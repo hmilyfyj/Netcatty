@@ -153,6 +153,37 @@ test("foreground PTY cancellation returns only a bounded tail", async () => {
   assert.equal(result.outputTruncated, true);
 });
 
+test("PTY cancellation delivers Ctrl+C as terminal data without a channel signal request", async () => {
+  const calls = [];
+  class SignalSpyPty extends EventEmitter {
+    signal(name) {
+      calls.push(["signal", name]);
+    }
+    write(data) {
+      if (data === "\x03") calls.push(["write", data]);
+      const marker = markerFromWrite(data);
+      if (!marker || this.started) return;
+      this.started = true;
+      queueMicrotask(() => {
+        this.emit("data", Buffer.from(`${marker}_S\n`));
+      });
+    }
+  }
+
+  const pty = new SignalSpyPty();
+  const job = startPtyJob(pty, "cancel-signal-request", {
+    shellKind: "posix",
+    timeoutMs: 1_000,
+    expectedPrompt: "$ ",
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  job.cancel();
+  pty.emit("data", Buffer.from("$ "));
+  const result = await job.resultPromise;
+  assert.equal(result.error, "Cancelled");
+  assert.deepEqual(calls, [["write", "\x03"]]);
+});
+
 test("background PTY jobs preserve output that has no trailing newline", async () => {
   const job = startPtyJob(new ShellBackedPty(), "printf 'abc'", {
     shellKind: "posix",
@@ -281,6 +312,21 @@ test("recognizes PowerShell on Linux/macOS prompts (`PS /home/alice>`)", () => {
   );
 });
 
+test("recognizes the macOS zsh default prompt without changing PowerShell/cmd detection", () => {
+  assert.equal(
+    resolveEffectiveShellKind(undefined, "hexiao@JosephdeMacBook-Pro-2 ~ % "),
+    "posix",
+  );
+  assert.equal(
+    resolveEffectiveShellKind(undefined, "hexiao@MacBook-Pro ~/git %", { loginShellHint: "powershell" }),
+    "posix",
+  );
+  assert.equal(
+    resolveEffectiveShellKind("posix", "hexiao@MacBook-Pro ~ % echo half-typed"),
+    "posix",
+  );
+});
+
 test("ignores ANSI-coloured PowerShell prompts when detecting the shell", () => {
   assert.equal(
     resolveEffectiveShellKind(undefined, "[32mPS C:\\Users\\alice>[0m"),
@@ -356,6 +402,19 @@ test("loginShellHint selects fish/posix/powershell/cmd without pinning confirmed
   assert.equal(
     resolveEffectiveShellKind(undefined, "alice@wsl:/mnt/c$", { loginShellHint: "cmd" }),
     "posix",
+  );
+  // Nested Kali two-line prompt: the last line alone is a bare `└─$`.
+  assert.equal(
+    resolveEffectiveShellKind(undefined, "┌──(kali㉿kali)-[~]\n\n└─$ ", { loginShellHint: "cmd" }),
+    "posix",
+  );
+  assert.equal(
+    resolveEffectiveShellKind(undefined, "┌──(root㉿kali)-[/tmp]\n\n└─#  1 ⨯", { loginShellHint: "powershell" }),
+    "posix",
+  );
+  assert.equal(
+    resolveEffectiveShellKind(undefined, "random output\n└─$ ", { loginShellHint: "cmd" }),
+    "cmd",
   );
   // Confirmed shellKind is never overridden by a login hint.
   assert.equal(
@@ -874,6 +933,13 @@ test("execViaRawPty does not prepend a line-clear before device commands", async
   assert.equal(result.ok, false);
 });
 
+test("powershell wrapper submits with CR only", () => {
+  const wrapped = buildWrappedCommand("Get-Location", "powershell", "__NCMCP_TEST__");
+  assert.ok(wrapped.endsWith("\r"));
+  assert.ok(!wrapped.endsWith("\r\n"));
+  assert.ok(buildWrappedCommand("echo test", "cmd", "__NCMCP_TEST__").endsWith("\r\n"));
+});
+
 test("cmd wrapper uses interactive cmd variable expansion", () => {
   const wrapped = buildWrappedCommand("ipconfig /all", "cmd", "__NCMCP_TEST__");
   assert.match(wrapped, /"%__NCMCP_TEST___CMD%"/);
@@ -966,6 +1032,25 @@ test("posix wrapper keeps cd contained in the subshell (documented trade-off)", 
     rmSync(cwd, { recursive: true, force: true });
   }
 });
+
+// A cancelled paced delivery may execute only the first physical line.
+// Neither partial delivery nor a complete command may change user shell hooks.
+for (const [partial, hasPS0] of [[true, true], [false, true], [true, false], [false, false]]) {
+  test(`posix ${partial ? "partial" : "complete"} wrapper preserves ${hasPS0 ? "set" : "unset"} PS0 and existing shell state`, () => {
+    const marker = "__NCMCP_TEST__";
+    const wrapped = buildWrappedCommand("echo HOOK_STATE_TEST", "posix", marker);
+    const script = partial ? wrapped.slice(0, wrapped.indexOf("\n") + 1) : wrapped;
+    const result = spawnSync("bash", ["--norc", "-c",
+      (hasPS0 ? 'PS0="[hook] "; ' : 'unset PS0; ') + '__NCMCP_PS0=user_value\n' + script
+        + 'printf "HOOK_STATE=<%s> SCRATCH=<%s>\\n" "$PS0" "$__NCMCP_PS0"',
+    ], { encoding: "utf8" });
+
+    assert.equal(result.error, undefined);
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(result.stdout.includes(`HOOK_STATE=<${hasPS0 ? "[hook] " : ""}> SCRATCH=<user_value>`), result.stdout);
+    if (!partial) assert.match(result.stdout, new RegExp(`${marker}_E:0`));
+  });
+}
 
 // Issue #3265: with plain HISTCONTROL the wrapper line is recorded in bash
 // history; arrow-up recall then redraws the marker text, the preload __NCMCP_
@@ -1481,4 +1566,39 @@ test("skipPendingInputClear does not send line-kill keys", async () => {
   assert.equal(input.includes("\u000b"), false);
   assert.match(input, /echo hi/);
   job.cancel();
+});
+
+
+test("execViaRawPty reports when it stopped collecting output at its cap", async () => {
+  const port = new EventEmitter();
+  port.write = () => {};
+  const resultPromise = execViaRawPty(port, "show log", { timeoutMs: 2_000, idleMs: 30 });
+  const chunk = "x".repeat(300 * 1024);
+  port.emit("data", chunk);
+  port.emit("data", chunk); // reaches the 512 KB cap
+  port.emit("data", "dropped-after-cap");
+  const capped = await resultPromise;
+  assert.equal(capped.outputTruncated, true);
+  assert.ok(!capped.stdout.includes("dropped-after-cap"));
+
+  const small = new EventEmitter();
+  small.write = () => {};
+  const pending = execViaRawPty(small, "show version", { timeoutMs: 2_000, idleMs: 30 });
+  small.emit("data", "short output");
+  const result = await pending;
+  assert.equal("outputTruncated" in result, false, "uncapped results are unchanged");
+});
+
+test("execViaChannel marks the result truncated when output exceeds its byte limit", async () => {
+  const stream = new EventEmitter();
+  stream.stderr = new EventEmitter();
+  stream.close = () => {};
+  const fakeClient = { exec(_command, callback) { callback(null, stream); } };
+  const pending = execViaChannel(fakeClient, "cat huge", { timeoutMs: 2_000, maxOutputBytes: 64 });
+  await new Promise((resolve) => setImmediate(resolve));
+  stream.emit("data", Buffer.from("a".repeat(200)));
+  const result = await pending;
+  assert.equal(result.ok, false);
+  assert.match(result.error, /exceeded the 64 byte limit/);
+  assert.equal(result.outputTruncated, true);
 });

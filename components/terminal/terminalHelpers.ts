@@ -6,7 +6,8 @@ import type { TerminalContextReader } from "../../domain/terminalContextRead";
 import type { TerminalSessionExitEvent } from "../../application/state/resolveTerminalSessionExitIntent";
 import { resolveSessionTabTitle } from "../../domain/sessionTabTitle";
 import { logger } from "../../lib/logger";
-import { getDropEntryLocalPath, type DropEntry } from "../../lib/sftpFileUtils";
+import { quoteSftpPathForShell, resolveSftpTerminalShellKind } from "../../domain/sftpTerminalPath";
+import { getPathForFile, type DropEntry } from "../../lib/sftpFileUtils";
 import { normalizeLineEndings } from "../../lib/utils";
 import { resolveSnippetMultiLineRunMode } from "../../domain/snippetRunMode";
 import type {
@@ -49,6 +50,11 @@ export interface TerminalBroadcastInputOptions {
    */
   sensitive?: boolean;
   /**
+   * Compose-bar send-to-all for orphan sessions while the toolbar broadcast
+   * switch stays off. Keystroke fan-out never sets this.
+   */
+  composePeerFanOut?: boolean;
+  /**
    * Observer for the sessions that actually received the payload (#3491):
    * the solo compose bar uses it to detect a fan-out delivered into a peer's
    * sensitive prompt (its password/MFA input) and keep that send
@@ -59,47 +65,22 @@ export interface TerminalBroadcastInputOptions {
 
 export { resolveSessionTabTitle };
 
-/**
- * Extract unique root paths from drop entries for local terminal path insertion.
- * For nested files, extracts the root folder path; for single files, uses the full path.
- * Paths with spaces are quoted.
- */
-export function extractRootPathsFromDropEntries(dropEntries: DropEntry[]): string[] {
-  const paths: string[] = [];
-  const seenPaths = new Set<string>();
+/** The native drop contains one File per selected root, including directories. */
+export function getLocalTerminalDropPaths(files: FileList, shellType?: TerminalSession["shellType"]): string[] {
+  const paths = new Set<string>();
+  for (const file of Array.from(files)) {
+    const path = getPathForFile(file);
+    if (!path) continue;
 
-  for (const entry of dropEntries) {
-    const fullPath = getDropEntryLocalPath(entry);
-    if (!fullPath) continue;
-
-    const pathParts = entry.relativePath.split("/");
-
-    if (pathParts.length > 1) {
-      const rootFolderName = pathParts[0];
-      const separator = fullPath.includes("\\") ? "\\" : "/";
-
-      const rootFolderIndex = fullPath.lastIndexOf(separator + rootFolderName + separator);
-      const altRootFolderIndex = fullPath.lastIndexOf(separator + rootFolderName);
-      const folderStartIndex = rootFolderIndex !== -1
-        ? rootFolderIndex + 1
-        : (altRootFolderIndex !== -1 ? altRootFolderIndex + 1 : -1);
-
-      if (folderStartIndex !== -1) {
-        const folderEndIndex = folderStartIndex + rootFolderName.length;
-        const folderPath = fullPath.substring(0, folderEndIndex);
-
-        if (!seenPaths.has(folderPath)) {
-          paths.push(folderPath.includes(" ") ? `"${folderPath}"` : folderPath);
-          seenPaths.add(folderPath);
-        }
-      }
-    } else if (!seenPaths.has(fullPath)) {
-      paths.push(fullPath.includes(" ") ? `"${fullPath}"` : fullPath);
-      seenPaths.add(fullPath);
+    const shellKind = resolveSftpTerminalShellKind(shellType, { path });
+    const quoted = quoteSftpPathForShell(path, shellKind ?? "cmd");
+    // With an unidentified Windows shell, use only quoting that also stays literal in PowerShell.
+    if (!quoted || (!shellKind && /[$`“”„‟]/u.test(path))) {
+      throw new Error("Cannot insert the dropped path into the terminal");
     }
+    paths.add(quoted);
   }
-
-  return paths;
+  return [...paths];
 }
 
 /**
@@ -198,7 +179,7 @@ export interface TerminalProps {
   onTerminalFontSizeChange?: (fontSize: number) => void;
   onStatusChange?: (sessionId: string, status: TerminalSession["status"], sftpHost?: Host) => void;
   onSessionExit?: (sessionId: string, evt: TerminalSessionExitEvent) => void;
-  onTerminalDataCapture?: (sessionId: string, data: string) => void;
+  onTerminalDataCapture?: (sessionId: string, data: string) => void | Promise<void>;
   onOsDetected?: (hostId: string, distro: string) => void;
   onCloseSession?: (sessionId: string) => void;
   onUpdateHost?: (host: Host) => void;
@@ -236,6 +217,9 @@ export interface TerminalProps {
   onOpenTheme?: () => void;
   onOpenSystem?: () => void;
   isBroadcastEnabled?: boolean;
+  /** Compose-bar send target for solo sessions. Workspace compose lives on the layer. */
+  composeSendToAll?: boolean;
+  onToggleComposeSendTarget?: () => void;
   onToggleBroadcast?: () => void;
   onToggleComposeBar?: () => void;
   isWorkspaceComposeBarOpen?: boolean;
@@ -252,6 +236,7 @@ export interface TerminalProps {
       options?: {
         broadcast?: boolean;
         multiLineRunMode?: Snippet["multiLineRunMode"];
+        preferBracketedPaste?: boolean;
         focus?: boolean;
       },
     ) => boolean | Promise<boolean>) | null,
@@ -447,6 +432,11 @@ export function shouldClaimDisconnectedDialogFocus({
     }
     // Sink already focused.
     return active !== dialogNode;
+  }
+  // An open compose draft owns Enter: empty reconnects from the bar, and a
+  // non-empty draft must keep send behavior (#3767). Do not park focus here.
+  if (active.closest("[data-section='terminal-compose-bar']")) {
+    return false;
   }
   const terminalRoot = resolveDisconnectedDialogTerminalRoot(dialogNode, sessionRoot);
   if (terminalRoot?.contains(active)) {

@@ -14,7 +14,7 @@ function loadCrypto(t, { native = false, dependency = "installed", binding } = {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "netcatty-ssh-crypto-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.mkdirSync(path.join(dir, "crypto"));
-  for (const file of ["crypto.js", "utils.js", "constants.js", "crypto/poly1305.js"]) {
+  for (const file of ["crypto.js", "utils.js", "constants.js", "crypto/poly1305.js", "crypto/chacha20.js"]) {
     fs.copyFileSync(path.join(PROTOCOL_DIR, file), path.join(dir, file));
   }
   for (const name of ["asn1", "safer-buffer"]) {
@@ -100,8 +100,8 @@ test("SSH ChaCha20 works without an OpenSSL primitive or native addon", async (t
   const packet = cipher.allocPacket(payload.length);
   payload.copy(packet, 5);
   cipher.encrypt(packet);
-  assert.equal(backend.CHACHA20_SUPPORTED, true);
   assert.ok(constants.SUPPORTED_CIPHER.includes(CIPHER));
+  assert.ok(constants.DEFAULT_CIPHER.includes(CIPHER));
   const received = [];
   const decipher = makeDecipher(backend, Buffer.alloc(64, 7), 42, (data) => { received.push(Buffer.from(data)); });
   const wire = Buffer.concat(chunks);
@@ -109,22 +109,22 @@ test("SSH ChaCha20 works without an OpenSSL primitive or native addon", async (t
   assert.deepEqual(received, [payload]);
 });
 
-test("SSH ChaCha20 is absent when both native and fallback primitives are missing", async (t) => {
-  const { backend, constants } = loadCrypto(t, { dependency: "missing" });
-  await backend.init;
-  assert.equal(backend.CHACHA20_SUPPORTED, false);
-  assert.equal(constants.SUPPORTED_CIPHER.includes(CIPHER), false);
-  assert.ok(constants.SUPPORTED_CIPHER.includes("aes128-ctr"));
+test("a missing ChaCha20 fallback dependency fails eagerly when native ChaCha20 is absent", (t) => {
+  assert.throws(() => loadCrypto(t, { dependency: "missing" }), /@noble\/ciphers\/chacha\.js/);
 });
 
-test("a broken ChaCha20 dependency rejects initialization", async (t) => {
-  const { backend } = loadCrypto(t, { dependency: "broken" });
-  await assert.rejects(backend.init, /broken chacha dependency/);
+test("a broken ChaCha20 dependency throws when native ChaCha20 is absent", (t) => {
+  assert.throws(() => loadCrypto(t, { dependency: "broken" }), /broken chacha dependency/);
 });
 
-test("a ChaCha20 dependency missing its raw primitive rejects initialization", async (t) => {
+test("a ChaCha20 dependency missing its raw primitive fails encryption when native ChaCha20 is absent", async (t) => {
   const { backend } = loadCrypto(t, { dependency: "missing-export" });
-  await assert.rejects(backend.init, /does not export chacha20orig/);
+  await backend.init;
+  const allocator = makeCipher(backend, Buffer.alloc(64), 0, () => {});
+  const packet = allocator.allocPacket(1);
+  packet[5] = 0x42;
+  assert.throws(() => allocator.encrypt(packet), /chacha20orig is not a function/);
+  allocator.free();
 });
 
 test("ChaCha20 fallback matches OpenSSL packets in both directions", async (t) => {
@@ -184,7 +184,6 @@ test("ChaCha20 fallback rejects tampering and never delivers unauthenticated pay
 test("native ChaCha20 does not load the fallback dependency", async (t) => {
   const { backend } = loadCrypto(t, { native: true, dependency: "broken" });
   await backend.init;
-  assert.equal(backend.CHACHA20_SUPPORTED, true);
   const allocator = makeCipher(backend, Buffer.alloc(64), 0, () => {});
   const packet = allocator.allocPacket(1);
   packet[5] = 0x42;

@@ -6,24 +6,21 @@
  * No avatars. Thinking blocks are collapsible.
  */
 
-import { AlertCircle, BookOpen, FileText, RotateCcw, SquareTerminal, X, ZoomIn, ZoomOut } from 'lucide-react';
+import { AlertCircle, BookOpen, FileText, GitFork, RotateCcw, SquareTerminal, X, ZoomIn, ZoomOut } from 'lucide-react';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../../application/i18n/I18nProvider';
-import type { ChatMessage, ToolCall as AgentToolCall } from '../../infrastructure/ai/types';
+import type { AISessionContextCompaction, ChatMessage, ToolCall as AgentToolCall } from '../../infrastructure/ai/types';
+import { getForkableMessageIds } from '../../domain/aiSessionFork';
 import { Dialog, DialogContent, DialogTitle } from '../ui/dialog';
+import { Button } from '../ui/button';
 import {
   Conversation,
   ConversationContent,
   ConversationScrollButton,
 } from '../ai-elements/conversation';
-import { LazyMessageResponse } from '../ai-elements/LazyMessageResponse';
+import { ChatFileReply } from './ChatFileReply';
 import { Message, MessageContent } from '../ai-elements/messageShell';
-import {
-  AI_MARKDOWN_WARMUP_INITIAL_DELAY_MS,
-  AI_MARKDOWN_WARMUP_RESUME_DELAY_MS,
-  isAiComposerTyping,
-  scheduleAiMarkdownWarmup,
-} from './aiMarkdownWarmup';
+import { warmAiMarkdownRenderer } from './aiMarkdownWarmup';
 import { ToolCall } from '../ai-elements/tool-call';
 import ThinkingBlock from './ThinkingBlock';
 import AgentActivityGroup from './AgentActivityGroup';
@@ -34,6 +31,8 @@ import {
   VaultArtifactNavigationProvider,
   type VaultArtifactNavSection,
 } from './toolArtifacts/VaultArtifactNavigationContext';
+import { parseRemoteDesktopToolArtifact } from './toolArtifacts/remoteDesktopToolArtifact';
+import { RemoteDesktopArtifactToolResult } from './toolArtifacts/RemoteDesktopArtifactToolResult';
 import { parseTerminalToolArtifact } from './toolArtifacts/terminalToolArtifact';
 import { TerminalArtifactToolResult } from './toolArtifacts/TerminalArtifactToolResult';
 import {
@@ -42,6 +41,8 @@ import {
 } from './toolArtifacts/toolArtifactNames';
 import { parseVaultToolArtifact } from './toolArtifacts/vaultToolArtifact';
 import { VaultArtifactToolResult } from './toolArtifacts/VaultArtifactToolResult';
+import { parsePluginToolArtifact } from './toolArtifacts/pluginToolArtifact';
+import { PluginArtifactToolResult } from './toolArtifacts/PluginArtifactToolResult';
 import type { Host, Snippet, VaultNote } from '../../types';
 import {
   onApprovalRequest,
@@ -67,6 +68,7 @@ import {
 } from '../../infrastructure/ai/shared/codebuddyElicitations';
 import {
   buildGrantsFromApproval,
+  isFreshApprovalOnlyCapability,
   resolveCapabilityId,
 } from '../../infrastructure/ai/harness/permissionGrants';
 import {
@@ -89,9 +91,14 @@ import ChatJumpNav from './ChatJumpNav';
 interface ChatMessageListProps {
   messages: ChatMessage[];
   isStreaming?: boolean;
+  onContinue?: () => void;
   /** Active chat session ID — used to filter standalone MCP approval blocks */
   activeSessionId?: string | null;
   activeCompaction?: ActiveCompactionUi | null;
+  /** Stored compaction summary for the viewed session — fork boundaries must not fall inside its coverage. */
+  contextCompaction?: AISessionContextCompaction | null;
+  /** Present when the panel supports forking a conversation from a completed assistant response. */
+  onForkFromMessage?: (messageId: string) => void;
   notes?: VaultNote[];
   hosts?: Host[];
   snippets?: Snippet[];
@@ -160,6 +167,8 @@ export function buildCodexApprovalRenderPlan(
 const MESSAGE_RENDER_BATCH = 50;
 const MESSAGE_RENDER_STEP = 50;
 
+const EMPTY_FORKABLE_SET: ReadonlySet<string> = new Set();
+
 export function pruneResolvedApprovals(
   previous: ReadonlyMap<string, boolean>,
   messages: readonly ChatMessage[],
@@ -178,8 +187,11 @@ export function pruneResolvedApprovals(
 const ChatMessageList: React.FC<ChatMessageListProps> = ({
   messages,
   isStreaming,
+  onContinue,
   activeSessionId,
   activeCompaction = null,
+  contextCompaction,
+  onForkFromMessage,
   notes = [],
   hosts = [],
   snippets = [],
@@ -272,6 +284,12 @@ const ChatMessageList: React.FC<ChatMessageListProps> = ({
       return;
     }
     const capabilityId = request.capabilityId ?? resolveCapabilityId(request.toolName);
+    if (isFreshApprovalOnlyCapability(capabilityId)) {
+      resolveApproval(toolCallId, true);
+      setPendingApprovals(prev => { const m = new Map(prev); m.delete(toolCallId); return m; });
+      setResolvedApprovals(prev => new Map(prev).set(toolCallId, true));
+      return;
+    }
     const persistGrants = buildGrantsFromApproval(capabilityId, request.args, request.chatSessionId);
     resolveApproval(toolCallId, { approved: true, persistGrants });
     setPendingApprovals(prev => { const m = new Map(prev); m.delete(toolCallId); return m; });
@@ -382,22 +400,25 @@ const ChatMessageList: React.FC<ChatMessageListProps> = ({
     [messages],
   );
 
-  // Do not start Streamdown on expand. Import cannot be cancelled, and idle
-  // right after open collides with the first few keystrokes. History stays
-  // plaintext until send, composer blur, or a long unfocused delay.
+  // Warm Streamdown immediately once assistant markdown is on screen so opening
+  // any chat renders formatted markdown right away instead of sitting as raw text.
   useEffect(() => {
-    if (!hasAssistantMarkdown) return undefined;
-    return scheduleAiMarkdownWarmup({
-      isBusy: isAiComposerTyping,
-      initialDelayMs: AI_MARKDOWN_WARMUP_INITIAL_DELAY_MS,
-      resumeDelayMs: AI_MARKDOWN_WARMUP_RESUME_DELAY_MS,
-    });
+    if (!hasAssistantMarkdown) return;
+    void warmAiMarkdownRenderer();
   }, [hasAssistantMarkdown]);
 
   const visibleMessages = useMemo(
     () => messages.filter((message) => message.role !== 'system'),
     [messages],
   );
+
+  // "Fork from here" targets: completed assistant responses whose whole
+  // prefix is a safe fork boundary (fully resolved tool calls, stored
+  // compaction summary still accurate). Hidden entirely while a turn streams.
+  const forkableMessageIds = useMemo(() => {
+    if (!onForkFromMessage || isStreaming) return EMPTY_FORKABLE_SET;
+    return getForkableMessageIds({ messages, contextCompaction: contextCompaction ?? undefined });
+  }, [onForkFromMessage, isStreaming, messages, contextCompaction]);
 
   // While a jump target is active, re-resolve the tail against the current list
   // so streaming appends cannot slide the window past the selected message.
@@ -527,6 +548,8 @@ const ChatMessageList: React.FC<ChatMessageListProps> = ({
         : resolved === false
           ? "denied" as const
           : undefined;
+    const effectiveCapabilityId = pendingRequest?.capabilityId ?? resolveCapabilityId(toolCall.name);
+    const allowAlways = pendingRequest?.allowSession !== false && !isFreshApprovalOnlyCapability(effectiveCapabilityId);
     return [(
       <div key={toolCall.id} className="px-2 py-1.5">
         <ToolCall
@@ -537,12 +560,12 @@ const ChatMessageList: React.FC<ChatMessageListProps> = ({
           approvalStatus={approvalStatus}
           approvalId={isPending ? toolCall.id : undefined}
           onApproveOnce={() => handleApproveOnce(toolCall.id)}
-          onAlwaysAllow={() => handleAlwaysAllow(toolCall.id, pendingRequest ?? {
+          onAlwaysAllow={allowAlways ? () => handleAlwaysAllow(toolCall.id, pendingRequest ?? {
             toolCallId: toolCall.id,
             toolName: toolCall.name,
             args: toolCall.arguments ?? {},
             chatSessionId: activeSessionId ?? undefined,
-          })}
+          }) : undefined}
           onReject={() => handleReject(toolCall.id)}
         />
       </div>
@@ -600,7 +623,35 @@ const ChatMessageList: React.FC<ChatMessageListProps> = ({
               && displayedMessages[end].role === "assistant";
 
             const renderToolResultItem = (item: typeof toolResults[number]) => {
+              const pluginArtifact = parsePluginToolArtifact(item.name, item.content, item.isError);
+              if (pluginArtifact) {
+                return (
+                  <PluginArtifactToolResult
+                    key={item.toolCallId}
+                    artifact={pluginArtifact}
+                  />
+                );
+              }
               const artifactToolName = item.artifactToolName ?? item.name;
+              const remoteDesktopArtifact = parseRemoteDesktopToolArtifact(
+                artifactToolName,
+                item.content,
+                item.args,
+                item.isError,
+              );
+              if (remoteDesktopArtifact) {
+                return (
+                  <RemoteDesktopArtifactToolResult
+                    key={item.toolCallId}
+                    artifact={remoteDesktopArtifact}
+                    toolName={artifactToolName}
+                    args={item.args}
+                    result={item.content}
+                    isError={item.isError}
+                    onOpenImagePreview={openPreview}
+                  />
+                );
+              }
               const terminalArtifact = parseTerminalToolArtifact(artifactToolName, item.content);
               if (terminalArtifact) {
                 return (
@@ -649,6 +700,31 @@ const ChatMessageList: React.FC<ChatMessageListProps> = ({
               );
             }
 
+            const pluginArtifactItems = toolResults
+              .map((item) => ({ item, artifact: parsePluginToolArtifact(item.name, item.content, item.isError) }))
+              .filter((entry): entry is { item: typeof toolResults[number]; artifact: NonNullable<ReturnType<typeof parsePluginToolArtifact>> } => entry.artifact !== null);
+            const nonPluginItems = toolResults.filter(
+              (item) => parsePluginToolArtifact(item.name, item.content, item.isError) === null,
+            );
+
+            if (pluginArtifactItems.length > 0) {
+              return (
+                <div key={`tool-group-${message.id}`} className="space-y-2 py-0.5">
+                  {nonPluginItems.length > 0 && (
+                    <ToolCallGroup
+                      count={nonPluginItems.length}
+                      defaultExpanded={!hasAssistantAfter}
+                    >
+                      {nonPluginItems.map(renderToolResultItem)}
+                    </ToolCallGroup>
+                  )}
+                  {pluginArtifactItems.map(({ item, artifact }) => (
+                    <PluginArtifactToolResult key={item.toolCallId} artifact={artifact} />
+                  ))}
+                </div>
+              );
+            }
+
             return (
               <ToolCallGroup
                 key={`tool-group-${message.id}`}
@@ -693,20 +769,32 @@ const ChatMessageList: React.FC<ChatMessageListProps> = ({
                 {isUser && !hideAttachments && (message.attachments ?? message.images)?.length && (
                   <div className="flex gap-1.5 flex-wrap mb-1">
                     {(message.attachments ?? message.images)!.map((att, i) => (
-                      att.terminalSelection ? (
+                      !att.vaultNoteId && (att.contentUnavailable || !att.base64Data) ? (
                         <div
                           key={att.filename ? `${att.filename}-${i}` : `att-${message.id}-${i}`}
-                          className="inline-flex items-center gap-1.5 h-7 px-2 rounded-md bg-muted/20 border border-border/20 text-[11px] text-foreground/70"
+                          className="inline-flex items-center gap-1.5 min-h-7 px-2 py-1 rounded-md bg-background/60 border border-primary/20 text-[11px] text-foreground/80"
+                          title={t('ai.chat.attachmentContentUnavailable')}
                         >
-                          <SquareTerminal size={12} className="text-muted-foreground/60 shrink-0" />
+                          {att.terminalSelection
+                            ? <SquareTerminal size={12} className="text-foreground/60 shrink-0" />
+                            : <FileText size={12} className="text-foreground/60 shrink-0" />}
+                          <span className="truncate max-w-[150px]">{att.filename || (att.terminalSelection ? 'terminal selection' : 'file')}</span>
+                          <span className="text-muted-foreground">{t('ai.chat.attachmentContentUnavailable')}</span>
+                        </div>
+                      ) : att.terminalSelection ? (
+                        <div
+                          key={att.filename ? `${att.filename}-${i}` : `att-${message.id}-${i}`}
+                          className="inline-flex items-center gap-1.5 h-7 px-2 rounded-md bg-background/60 border border-primary/20 text-[11px] text-foreground/80"
+                        >
+                          <SquareTerminal size={12} className="text-foreground/60 shrink-0" />
                           <span className="truncate max-w-[150px]">{att.filename || 'terminal selection'}</span>
                         </div>
                       ) : att.vaultNoteId ? (
                         <div
                           key={att.filename ? `${att.filename}-${i}` : `att-${message.id}-${i}`}
-                          className="inline-flex items-center gap-1.5 h-7 px-2 rounded-md bg-muted/20 border border-border/20 text-[11px] text-foreground/70"
+                          className="inline-flex items-center gap-1.5 h-7 px-2 rounded-md bg-background/60 border border-primary/20 text-[11px] text-foreground/80"
                         >
-                          <BookOpen size={12} className="text-muted-foreground/60 shrink-0" />
+                          <BookOpen size={12} className="text-foreground/60 shrink-0" />
                           <span className="truncate max-w-[150px]">{att.vaultNoteTitle || att.filename || 'note'}</span>
                         </div>
                       ) : att.mediaType.startsWith('image/') ? (
@@ -714,15 +802,15 @@ const ChatMessageList: React.FC<ChatMessageListProps> = ({
                           key={att.filename ? `${att.filename}-${i}` : `att-${message.id}-${i}`}
                           src={`data:${att.mediaType};base64,${att.base64Data}`}
                           alt={att.filename || 'image'}
-                          className="max-h-[120px] max-w-[200px] rounded-md object-contain border border-border/20 cursor-pointer hover:opacity-80 transition-opacity"
+                          className="max-h-[120px] max-w-[200px] rounded-md object-contain border border-primary/20 cursor-pointer hover:opacity-80 transition-opacity"
                           onClick={() => openPreview(`data:${att.mediaType};base64,${att.base64Data}`, att.filename || 'image')}
                         />
                       ) : (
                         <div
                           key={att.filename ? `${att.filename}-${i}` : `att-${message.id}-${i}`}
-                          className="inline-flex items-center gap-1.5 h-7 px-2 rounded-md bg-muted/20 border border-border/20 text-[11px] text-foreground/70"
+                          className="inline-flex items-center gap-1.5 h-7 px-2 rounded-md bg-background/60 border border-primary/20 text-[11px] text-foreground/80"
                         >
-                          <FileText size={12} className="text-muted-foreground/60 shrink-0" />
+                          <FileText size={12} className="text-foreground/60 shrink-0" />
                           <span className="truncate max-w-[120px]">{att.filename || 'file'}</span>
                         </div>
                       )
@@ -745,9 +833,7 @@ const ChatMessageList: React.FC<ChatMessageListProps> = ({
                       : (
                           <React.Profiler {...getAIPanelProfilerProps('AIChatPanel.Markdown')}>
                             <div data-ai-content="markdown">
-                              <LazyMessageResponse deferUntilWarm isAnimating={!!isThisStreaming}>
-                                {message.content}
-                              </LazyMessageResponse>
+                              <ChatFileReply content={message.content} isAnimating={!!isThisStreaming} />
                             </div>
                           </React.Profiler>
                         )
@@ -784,6 +870,18 @@ const ChatMessageList: React.FC<ChatMessageListProps> = ({
                   </div>
                 )}
 
+                {message.iterationLimit != null && (
+                  <div role="status" className="rounded-md border border-border/60 bg-muted/30 px-3 py-2 text-sm">
+                    <p>{t('ai.chat.iterationLimitReached', { limit: message.iterationLimit })}</p>
+                    <button
+                      type="button"
+                      onClick={onContinue}
+                      disabled={!!isStreaming || !onContinue}
+                      className="mt-2 rounded-md border border-border px-2 py-1 text-xs font-medium hover:bg-muted disabled:opacity-50 disabled:cursor-not-allowed"
+                    >{t('ai.chat.continue')}</button>
+                  </div>
+                )}
+
                 {/* Error info */}
                 {message.errorInfo && (
                   <div className="flex items-start gap-2 px-3 py-2 rounded-md bg-destructive/10 border border-destructive/20 text-sm">
@@ -796,6 +894,22 @@ const ChatMessageList: React.FC<ChatMessageListProps> = ({
                         <p className="text-muted-foreground text-xs mt-1">{t('ai.chat.retryHint')}</p>
                       )}
                     </div>
+                  </div>
+                )}
+
+                {/* Fork from here — copies the conversation up to this completed
+                    response into a new session. Only on safe boundaries; hidden
+                    while a turn streams (forkableMessageIds empty). */}
+                {!isUser && onForkFromMessage && forkableMessageIds.has(message.id) && (
+                  <div className="flex -mt-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100">
+                    <button
+                      type="button"
+                      onClick={() => onForkFromMessage(message.id)}
+                      className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground/40 hover:text-foreground hover:bg-white/[0.05] transition-colors cursor-pointer"
+                    >
+                      <GitFork size={11} />
+                      <span>{t('ai.chat.forkFromHere')}</span>
+                    </button>
                   </div>
                 )}
               </MessageContent>
@@ -831,6 +945,7 @@ const ChatMessageList: React.FC<ChatMessageListProps> = ({
         {!hideToolCalls && Array.from(pendingApprovals.entries())
           .filter(([id, req]) => {
             if (!id.startsWith('mcp_approval_')) return false;
+            if (req.interactionKind === 'plan-review') return false;
             // External MCP approvals render in ExternalMcpApprovalsHost so they
             // remain visible even when the Catty AI panel is closed.
             if (req.chatSessionId === '__external_mcp__') return false;
@@ -849,13 +964,38 @@ const ChatMessageList: React.FC<ChatMessageListProps> = ({
                     approvalStatus={'pending'}
                     approvalId={id}
                     onApproveOnce={() => handleApproveOnce(id)}
-                    onAlwaysAllow={() => handleAlwaysAllow(id, req)}
+                    onAlwaysAllow={
+                      req.allowSession === false
+                      || isFreshApprovalOnlyCapability(req.capabilityId ?? resolveCapabilityId(req.toolName))
+                        ? undefined
+                        : () => handleAlwaysAllow(id, req)
+                    }
                     onReject={() => handleReject(id)}
                   />
                 </div>
               </React.Profiler>
             );
           })}
+
+        {Array.from(pendingApprovals.entries())
+          .filter(([, request]) => request.interactionKind === 'plan-review'
+            && activeSessionId && request.chatSessionId === activeSessionId)
+          .map(([id, request]) => (
+            <section key={id} aria-label={t('ai.planReview.title')} className="min-w-0 space-y-2 rounded-md border border-border bg-card p-3">
+              <h3 className="text-xs font-semibold">{t('ai.planReview.title')}</h3>
+              <div tabIndex={0} className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-sm bg-muted/50 p-2 text-xs leading-relaxed focus-visible:outline focus-visible:outline-ring">
+                {typeof request.args.plan === 'string' ? request.args.plan : null}
+              </div>
+              <div className="flex flex-wrap justify-end gap-2">
+                <Button type="button" size="sm" variant="outline" onClick={() => handleReject(id)}>
+                  {t('ai.planReview.keepPlanning')}
+                </Button>
+                <Button type="button" size="sm" onClick={() => handleApproveOnce(id)}>
+                  {t('ai.planReview.approveAndImplement')}
+                </Button>
+              </div>
+            </section>
+          ))}
 
         {!hideToolCalls && standaloneCodexApprovals
           .map(({ approvalId, request }) => (
@@ -893,7 +1033,8 @@ const ChatMessageList: React.FC<ChatMessageListProps> = ({
             />
           ))}
         {(Array.from(pendingCodebuddyElicitations.values()) as CodebuddyElicitation[])
-          .filter((elicitation) => !activeSessionId || elicitation.chatSessionId === activeSessionId)
+          .filter((elicitation) => elicitation.chatSessionId === activeSessionId
+            || (!activeSessionId && !elicitation.request.source))
           .map((elicitation) => (
             <CodebuddyElicitationCard
               key={`${elicitation.elicitationId}:${elicitation.requestInstanceId ?? 0}`}
@@ -1034,6 +1175,7 @@ const ChatMessageList: React.FC<ChatMessageListProps> = ({
 
 function areMessagesEqual(prev: ChatMessageListProps, next: ChatMessageListProps): boolean {
   if (prev.isStreaming !== next.isStreaming) return false;
+  if (prev.onContinue !== next.onContinue) return false;
   if (prev.activeSessionId !== next.activeSessionId) return false;
   if (prev.notes !== next.notes) return false;
   if (prev.hosts !== next.hosts) return false;
@@ -1042,6 +1184,8 @@ function areMessagesEqual(prev: ChatMessageListProps, next: ChatMessageListProps
   if (prev.onOpenVaultHost !== next.onOpenVaultHost) return false;
   if (prev.onOpenVaultSnippet !== next.onOpenVaultSnippet) return false;
   if (prev.onOpenVaultSection !== next.onOpenVaultSection) return false;
+  if (prev.onForkFromMessage !== next.onForkFromMessage) return false;
+  if (prev.contextCompaction !== next.contextCompaction) return false;
   if (prev.messages.length !== next.messages.length) return false;
   if (prev.messages === next.messages) return true;
 
@@ -1060,6 +1204,7 @@ function areMessagesEqual(prev: ChatMessageListProps, next: ChatMessageListProps
         p.statusText !== n.statusText ||
         p.executionStatus !== n.executionStatus ||
         p.errorInfo !== n.errorInfo ||
+        p.iterationLimit !== n.iterationLimit ||
         p.toolCalls !== n.toolCalls ||
         p.toolResults !== n.toolResults ||
         p.agentActivities !== n.agentActivities ||

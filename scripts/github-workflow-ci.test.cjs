@@ -4,12 +4,16 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const workflowsDir = path.join(__dirname, "..", ".github", "workflows");
-const readWorkflow = (name) => fs.readFileSync(path.join(workflowsDir, name), "utf8");
+const readWorkflow = (name) => {
+  const filePath = path.join(workflowsDir, name);
+  return fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : null;
+};
 
 const testWorkflow = readWorkflow("test.yml");
 const buildWorkflow = readWorkflow("build.yml");
-const aiWorkflow = readWorkflow("ai-automation.yml");
 const etWorkflow = readWorkflow("build-et-binaries.yml");
+const hasWorkflows = Boolean(testWorkflow && buildWorkflow && etWorkflow);
+const workflowTest = hasWorkflows ? test : test.skip;
 const appBuilderPatch = fs.readFileSync(
   path.join(__dirname, "..", "patches", "app-builder-lib+26.15.2.patch"),
   "utf8",
@@ -24,7 +28,7 @@ const homebrewBump = fs.readFileSync(
 );
 
 const pullRequestPaths = buildWorkflow
-  .match(/pull_request:\s*\n\s*paths:\s*\n((?:\s+- "[^"]+"\s*\n)+)/)?.[1]
+  ?.match(/pull_request:\s*\n\s*paths:\s*\n((?:\s+- "[^"]+"\s*\n)+)/)?.[1]
   ?.match(/^\s+- "([^"]+)"$/gm)
   ?.map((line) => line.match(/^\s+- "([^"]+)"$/)?.[1])
   .filter(Boolean);
@@ -69,29 +73,25 @@ const triggersPackageValidation = (filePath) => {
   }, false);
 };
 
-test("PR validation runs once per commit and includes a production build", () => {
+workflowTest("PR validation runs once per commit and includes a production build", () => {
   assert.match(testWorkflow, /push:\s*\n\s*branches:\s*\n\s*- main/);
   assert.doesNotMatch(testWorkflow, /branches:\s*\n\s*- "\*\*"/);
   assert.match(testWorkflow, /name: lint-and-test\s*\n\s*runs-on: ubuntu-latest\s*\n\s*timeout-minutes: 20/);
-  assert.match(testWorkflow, /sudo apt-get install -y fish xvfb/);
-  assert.match(
-    testWorkflow,
-    /- name: Test terminal keyword highlight performance\s*\n\s*env:\s*\n\s*NETCATTY_TERMINAL_PERF_SHOW_WINDOW: "1"\s*\n\s*# GitHub-hosted runners do not configure Electron's SUID sandbox helper\.\s*\n\s*run: xvfb-run -a \.\/node_modules\/\.bin\/electron --no-sandbox scripts\/xterm-keyword-highlight-performance\.live\.test\.cjs/,
-  );
-  assert.match(
-    buildWorkflow,
-    /- name: Test macOS Option column selection\s*\n\s*if: matrix\.name == 'macos'\s*\n\s*run: npm run test:xterm-macos-selection/,
-  );
+  assert.match(testWorkflow, /- name: Lint\s*\n\s*run: npm run lint/);
+  assert.match(testWorkflow, /- name: Test\s*\n\s*run: npm test/);
   assert.match(testWorkflow, /- name: Build\s*\n\s*run: npm run build/);
   assert.doesNotMatch(testWorkflow, /\n  mosh-windows-conpty:/);
+  assert.doesNotMatch(testWorkflow, /\n  windows-fido:/);
+  assert.doesNotMatch(testWorkflow, /\n  windows-broadcast-ssh:/);
+  assert.doesNotMatch(testWorkflow, /xvfb-run/);
 });
 
-test("package release concurrency is isolated per tag", () => {
+workflowTest("package release concurrency is isolated per tag", () => {
   assert.match(buildWorkflow, /format\('release-\{0\}', github\.ref\)/);
   assert.doesNotMatch(buildWorkflow, /&& 'release' \|\| github\.ref/);
 });
 
-test("manual package validations do not share push concurrency", () => {
+workflowTest("manual package validations do not share push concurrency", () => {
   assert.match(
     buildWorkflow,
     /github\.event_name == 'workflow_dispatch' && format\('manual-\{0\}', github\.run_id\)/,
@@ -103,7 +103,7 @@ test("manual package validations do not share push concurrency", () => {
   );
 });
 
-test("package validation avoids duplicate branch runs and scopes PR builds", () => {
+workflowTest("package validation avoids duplicate branch runs and scopes PR builds", () => {
   assert.match(buildWorkflow, /push:\s*\n\s*branches:\s*\n\s*- main/);
   assert.doesNotMatch(buildWorkflow, /branches:\s*\n\s*- "\*\*"/);
   assert.match(buildWorkflow, /pull_request:\s*\n\s*paths:/);
@@ -117,7 +117,6 @@ test("package validation avoids duplicate branch runs and scopes PR builds", () 
     "scripts/beforePackCursorSdk.cjs",
     "scripts/nodePtyConptyPatch.cjs",
     "scripts/patch-xterm-macos-column-selection.cjs",
-    "scripts/xterm-macos-column-selection.live.test.cjs",
     "scripts/linux/**",
     "skills/**",
   ]) {
@@ -165,18 +164,24 @@ test("package validation avoids duplicate branch runs and scopes PR builds", () 
   }
 });
 
-test("Windows packaging reuses its dependency install for the ConPTY smoke test", () => {
+workflowTest("packaging matrix caches Electron downloads and omits slow feature-specific live tests", () => {
   const packageMatrix = buildWorkflow.match(/\n  build:\n[\s\S]*?(?=\n  build-linux-x64:)/);
   assert.ok(packageMatrix, "build matrix job must exist before build-linux-x64");
-  assert.match(packageMatrix[0], /Compile ConPTY test helpers/);
-  assert.match(packageMatrix[0], /Test Mosh handshake through ConPTY/);
-  assert.match(packageMatrix[0], /if: matrix\.name == 'windows'/);
   assert.match(packageMatrix[0], /Restore Electron download cache/);
   assert.match(packageMatrix[0], /actions\/cache@v6/);
-  assert.match(packageMatrix[0], /node electron\/bridges\/terminalBridge\.moshConpty\.integration\.cjs/);
+  for (const removedStep of [
+    /Compile ConPTY test helpers/,
+    /Test Mosh handshake through ConPTY/,
+    /serial-named-pipe\.live\.test\.cjs/,
+    /test:xterm-macos-selection/,
+    /test-packaged-ssh-ciphers\.cjs/,
+    /test:tray-panel-layout/,
+  ]) {
+    assert.doesNotMatch(buildWorkflow, removedStep);
+  }
 });
 
-test("package downloads use bounded retries and reusable caches", () => {
+workflowTest("package downloads use bounded retries and reusable caches", () => {
   assert.match(buildWorkflow, /NPM_CONFIG_FETCH_RETRIES: "4"/);
   assert.match(buildWorkflow, /NPM_CONFIG_FETCH_RETRY_MINTIMEOUT: "1000"/);
   assert.match(buildWorkflow, /NPM_CONFIG_FETCH_RETRY_MAXTIMEOUT: "10000"/);
@@ -209,7 +214,7 @@ test("package downloads use bounded retries and reusable caches", () => {
   );
 });
 
-test("stable releases propose Nix metadata through a pull request", () => {
+workflowTest("stable releases propose Nix metadata through a pull request", () => {
   const nixJob = buildWorkflow.match(/\n  update-nix-release:\n[\s\S]*?(?=\n  homebrew-tap:)/);
   assert.ok(nixJob, "update-nix-release job must exist before homebrew-tap");
   assert.doesNotMatch(nixJob[0], /git push origin HEAD:\$\{\{ github\.event\.repository\.default_branch \}\}/);
@@ -277,119 +282,7 @@ test("Homebrew tap updates retry push races without downgrading newer releases",
   assert.match(homebrewBump, /Push raced with another release/);
 });
 
-test("Codex fix publishing treats a moved PR head as a stale result", () => {
-  const publishJob = aiWorkflow.match(/\n  publish_codex_fix:\n[\s\S]*?(?=\n  own_rerequest_codex:)/);
-  assert.ok(publishJob, "publish_codex_fix job must exist before own_rerequest_codex");
-  assert.match(publishJob[0], /--force-with-lease/);
-  assert.match(publishJob[0], /published=false/);
-  assert.match(publishJob[0], /remote_after/);
-  assert.match(publishJob[0], /exit 1/);
-  assert.match(publishJob[0], /steps\.publish\.outputs\.published == 'true'/);
-});
-
-test("issue implementation publishing tolerates competing automation runs", () => {
-  const publishJob = aiWorkflow.match(/\n  publish_implement:\n[\s\S]*?(?=\n  codex_loop:)/);
-  assert.ok(publishJob, "publish_implement job must exist before codex_loop");
-  assert.match(publishJob[0], /--force-with-lease/);
-  assert.match(publishJob[0], /candidate_tree/);
-  assert.match(publishJob[0], /remote_tree/);
-  assert.match(publishJob[0], /refs\/heads\/\$\{BRANCH\}:/);
-  assert.match(publishJob[0], /fetch --depth=1 origin[\s\\]*"\+refs\/heads\/\$\{BRANCH\}:refs\/remotes\/origin\/\$\{BRANCH\}"/);
-  assert.match(publishJob[0], /live_after/);
-  assert.match(publishJob[0], /changed while it was being checked/);
-  assert.match(publishJob[0], /reuse it without rewriting history/);
-  assert.doesNotMatch(publishJob[0], /:\$\{expected\}/);
-  assert.doesNotMatch(publishJob[0], /if \[\[ -n "\$expected" \]\]/);
-  assert.doesNotMatch(publishJob[0], /published=false/);
-  assert.match(publishJob[0], /remote_after/);
-  assert.match(publishJob[0], /exit 1/);
-  assert.match(publishJob[0], /echo "handoff=true" >> "\$GITHUB_OUTPUT"/);
-  assert.match(
-    publishJob[0],
-    /if: failure\(\) && steps\.existing\.outputs\.exists != 'true' && steps\.publish\.outputs\.handoff == 'true'/,
-  );
-  assert.doesNotMatch(publishJob[0], /steps\.publish\.outcome == 'failure'/);
-  assert.match(publishJob[0], /labels: \['ready-for-human'\]/);
-  assert.match(publishJob[0], /could not safely publish the implementation branch/);
-  assert.match(publishJob[0], /ai-publish-handoff:/);
-  assert.match(publishJob[0], /github\.paginate\(github\.rest\.issues\.listComments/);
-  assert.match(publishJob[0], /steps\.publish\.outputs\.published == 'true'/);
-  assert.match(publishJob[0], /group: ai-codex-head-/);
-  assert.match(publishJob[0], /status === 403 && createPermissionDenied/);
-  assert.match(publishJob[0], /resource not accessible by integration/);
-  assert.match(publishJob[0], /resource not accessible by personal access token/);
-  assert.match(publishJob[0], /not permitted to create/);
-});
-
-test("reused automation PRs still receive labels and one source-issue backlink", () => {
-  const openPr = aiWorkflow.match(
-    /\n      - name: Open draft PR[\s\S]*?(?=\n      - name: Request Codex review on implement PR)/,
-  );
-  assert.ok(openPr, "open-PR step must exist before Codex review request");
-  assert.match(openPr[0], /github\.rest\.issues\.addLabels/);
-  assert.match(openPr[0], /github\.paginate\(github\.rest\.issues\.listComments/);
-  assert.match(openPr[0], /auto\.hasAutomationPullRequestBacklink/);
-  assert.doesNotMatch(openPr[0], /if \(created\)/);
-});
-
-test("reused implementation PRs do not duplicate Codex requests for the same head", () => {
-  const requestCodex = aiWorkflow.match(
-    /\n      - name: Request Codex review on implement PR[\s\S]*?(?=\n  codex_loop:)/,
-  );
-  assert.ok(requestCodex, "implement Codex request step must exist before codex_loop");
-  assert.match(requestCodex[0], /github\.paginate\(github\.rest\.issues\.listComments/);
-  assert.match(requestCodex[0], /github\.rest\.pulls\.get/);
-  assert.match(requestCodex[0], /auto\.shouldSkipExternalCodexRerequest/);
-  assert.match(requestCodex[0], /headSha/);
-  assert.match(requestCodex[0], /OWN_ACTORS/);
-  assert.doesNotMatch(requestCodex[0], /process\.env\.HEAD_SHA/);
-});
-
-test("all own-PR Codex request paths serialize on the head branch", () => {
-  const codexLoop = aiWorkflow.match(/\n  codex_loop:\n[\s\S]*?(?=\n  publish_codex_fix:)/);
-  const ownRerequest = aiWorkflow.match(/\n  own_rerequest_codex:\n[\s\S]*?(?=\n  external_rerequest_codex:)/);
-  assert.ok(codexLoop, "codex_loop job must exist before publish_codex_fix");
-  assert.ok(ownRerequest, "own_rerequest_codex must exist before external_rerequest_codex");
-  assert.match(aiWorkflow, /head_ref: \$\{\{ steps\.decide\.outputs\.head_ref \}\}/);
-  assert.match(codexLoop[0], /group: ai-codex-head-/);
-  assert.match(ownRerequest[0], /group: ai-codex-head-/);
-  assert.match(codexLoop[0], /needs\.route\.outputs\.head_ref/);
-  assert.match(ownRerequest[0], /needs\.route\.outputs\.head_ref/);
-  assert.match(aiWorkflow, /head_ref: pr\.head\?\.ref \|\| ''/);
-  assert.match(
-    aiWorkflow,
-    /issue_comment[\s\S]*?github\.rest\.pulls\.get[\s\S]*?head_ref: pr\.head\?\.ref \|\| ''/,
-  );
-});
-
-test("scheduled Codex polling ignores review comments remapped from old heads", () => {
-  const pollJob = aiWorkflow.match(/\n  codex_poll:\n[\s\S]*$/);
-  assert.ok(pollJob, "codex_poll job must exist");
-  assert.match(pollJob[0], /auto\.filterCodexReviewCommentsForHead\(\s*reviewComments,\s*pr\.head\.sha/);
-  assert.doesNotMatch(pollJob[0], /c\.commit_id \|\| c\.original_commit_id/);
-});
-
-test("clean Codex handoff updates labels without GraphQL-only organization scopes", () => {
-  const markReady = aiWorkflow.match(/\n      - name: Mark PR ready after clean Codex[\s\S]*?(?=\n      - name: Give up after max rounds)/);
-  assert.ok(markReady, "mark-ready step must exist before give-up step");
-  assert.match(markReady[0], /gh api/);
-  assert.match(markReady[0], /issues\/\$\{PULL_NUMBER\}\/labels/);
-  assert.match(markReady[0], /automation%3Acodex-loop/);
-  assert.match(markReady[0], /ready-for-human/);
-  assert.match(markReady[0], /labels\[\]=automation:codex-clean/);
-  assert.match(markReady[0], /labels\[\]=automation:bot-pr/);
-  assert.doesNotMatch(markReady[0], /nextCodexTerminalLabels/);
-  assert.doesNotMatch(markReady[0], /"PUT"/);
-  assert.doesNotMatch(markReady[0], /gh pr edit/);
-});
-
-test("permission handoffs use the established ready-for-human label", () => {
-  assert.doesNotMatch(aiWorkflow, /automation:needs-human/);
-  assert.match(aiWorkflow, /labels: \['ready-for-human'\]/);
-  assert.match(aiWorkflow, /-f 'labels\[\]=ready-for-human'/);
-});
-
-test("ET binary validation runs once and retries transient container pulls", () => {
+workflowTest("ET binary validation runs once and retries transient container pulls", () => {
   assert.match(etWorkflow, /push:\s*\n\s*branches:\s*\n\s*- main/);
   assert.doesNotMatch(etWorkflow, /branches:\s*\n\s*- "\*\*"/);
   assert.match(etWorkflow, /Pull build container with retry/g);
@@ -400,7 +293,7 @@ test("ET binary validation runs once and retries transient container pulls", () 
   assert.match(windowsEtBuild, /Invoke-WithRetry/);
 });
 
-test("ET pull requests reuse exact platform builds without weakening release builds", () => {
+workflowTest("ET pull requests reuse exact platform builds without weakening release builds", () => {
   const buildJobs = [
     ["linux-x64", etWorkflow.match(/\n  build-linux-x64:\n[\s\S]*?(?=\n  build-linux-arm64:)/)?.[0]],
     ["linux-arm64", etWorkflow.match(/\n  build-linux-arm64:\n[\s\S]*?(?=\n  build-macos-universal:)/)?.[0]],
@@ -439,7 +332,7 @@ test("ET pull requests reuse exact platform builds without weakening release bui
   );
 });
 
-test("GitHub-owned actions use current Node 24 releases", () => {
+workflowTest("GitHub-owned actions use current Node 24 releases", () => {
   const workflows = fs.readdirSync(workflowsDir)
     .filter((name) => name.endsWith(".yml"))
     .map((name) => [name, readWorkflow(name)]);

@@ -10,7 +10,7 @@ import {
   filterVaultImportKeyPassphrasesAgainstExisting,
   resolveVaultImportKeyPassphraseConflicts,
 } from "./vaultImport.ts";
-import { encodeCsvPassphrase } from "./vaultImport/csvCredentialFields.ts";
+import { encodeCsvPassphrase, encodeCsvLocalShell } from "./vaultImport/csvCredentialFields.ts";
 import type { Host } from "./models.ts";
 
 const mobaXtermSshSession = (
@@ -114,6 +114,26 @@ test("ssh_config import maps ForwardX11 no to disabled host X11 forwarding", () 
 
   assert.equal(result.hosts.length, 1);
   assert.equal(result.hosts[0].x11Forwarding, false);
+});
+
+test("ssh_config import merges an alias declared in several Host blocks", () => {
+  const result = importVaultHostsFromText("ssh_config", [
+    "Host hd-edu-web1",
+    "  HostName 10.147.28.11",
+    "  User root",
+    "",
+    "Host hd-edu-web1",
+    "  IdentityFile ~/.ssh/id_rsa",
+    "  IdentitiesOnly yes",
+  ].join("\n"));
+
+  assert.equal(result.hosts.length, 1);
+  const [host] = result.hosts;
+  assert.equal(host.label, "hd-edu-web1");
+  assert.equal(host.hostname, "10.147.28.11");
+  assert.equal(host.username, "root");
+  assert.deepEqual(host.identityFilePaths, ["~/.ssh/id_rsa"]);
+  assert.equal(host.identitiesOnly, true);
 });
 
 test("ssh_config import enables agent login for the macOS Keychain pattern", () => {
@@ -525,6 +545,73 @@ test("applyVaultImportDestination does not override retained key auth with ident
   assert.equal(targeted.hosts.length, 1);
   assert.deepEqual(targeted.hosts[0]?.identityFilePaths, ["~/.ssh/id_ed25519"]);
   assert.equal(targeted.hosts[0]?.identityId, undefined);
+});
+
+test("CSV import keeps default-shell local hosts distinct across OS values", () => {
+  // The merge key for local hosts must include the host OS: two default-shell
+  // entries (no shell/args/name/startDir) in the same group differ only by os,
+  // and dropping the second would silently lose that OS's default shell.
+  const csvQuote = (value: string): string => `"${value.replaceAll('"', '""')}"`;
+  const result = importVaultHostsFromText("csv", [
+    "Label,Hostname,Protocol,Group,LocalShell",
+    `Win,localhost,local,Tools,${csvQuote(encodeCsvLocalShell({ os: "windows" }))}`,
+    `Nix,localhost,local,Tools,${csvQuote(encodeCsvLocalShell({ os: "linux" }))}`,
+  ].join("\n"));
+
+  assert.deepEqual(result.issues, []);
+  assert.equal(result.stats.duplicates, 0);
+  assert.equal(result.hosts.length, 2);
+  assert.deepEqual(
+    result.hosts.map((host) => host.os),
+    ["windows", "linux"],
+  );
+});
+
+test("import destination keeps local shells distinct through the full pipeline", () => {
+  // applyVaultImportDestination re-dedupe and applyVaultHostImport must not
+  // collapse CMD/PowerShell entries back onto the endpoint-only merge key.
+  const csvQuote = (value: string): string => `"${value.replaceAll('"', '""')}"`;
+  const result = importVaultHostsFromText("csv", [
+    "Label,Hostname,Protocol,Group,LocalShell",
+    `CMD,localhost,local,Tools,${csvQuote(encodeCsvLocalShell({ os: "windows", shellName: "CMD" }))}`,
+    `PS,localhost,local,Tools,${csvQuote(encodeCsvLocalShell({ os: "windows", shellName: "PowerShell" }))}`,
+  ].join("\n"));
+  assert.equal(result.hosts.length, 2);
+
+  const targeted = applyVaultImportDestination(result, {
+    mode: "group",
+    group: "Imported",
+  });
+  assert.equal(targeted.hosts.length, 2);
+  assert.deepEqual(
+    targeted.hosts.map((host) => host.localShellName),
+    ["CMD", "PowerShell"],
+  );
+
+  const applied = applyVaultHostImport([], [], targeted);
+  assert.equal(applied.hosts.length, 2);
+  assert.equal(applied.skippedExistingCount, 0);
+
+  // Re-importing the same backup into the same destination must skip both
+  // existing shell entries instead of importing them again.
+  const reapplied = applyVaultHostImport(applied.hosts, [], targeted);
+  assert.equal(reapplied.hosts.length, 2);
+  assert.equal(reapplied.skippedExistingCount, 2);
+});
+
+test("applyVaultHostImport still dedupes identical local shells but keeps different shells", () => {
+  const csvQuote = (value: string): string => `"${value.replaceAll('"', '""')}"`;
+  const result = importVaultHostsFromText("csv", [
+    "Label,Hostname,Protocol,Group,LocalShell",
+    `CMD,localhost,local,Tools,${csvQuote(encodeCsvLocalShell({ os: "windows", shellName: "CMD" }))}`,
+    `PS,localhost,local,Tools,${csvQuote(encodeCsvLocalShell({ os: "windows", shellName: "PowerShell" }))}`,
+  ].join("\n"));
+
+  const existingCmd = result.hosts[0]!;
+  const applied = applyVaultHostImport([existingCmd], [], result);
+  assert.equal(applied.hosts.length, 2);
+  assert.equal(applied.skippedExistingCount, 1);
+  assert.equal(applied.addedHosts[0]?.localShellName, "PowerShell");
 });
 
 test("CSV import keeps working when KeyPath and Passphrase columns are absent", () => {
@@ -1171,4 +1258,70 @@ test("applyVaultHostImport can preserve distinct sessions with the same endpoint
   assert.equal(merged.addedCount, 2);
   assert.equal(merged.skippedExistingCount, 0);
   assert.equal(merged.hosts.length, 3);
+});
+
+test("RDP format detection and import builds standalone Windows RDP host", () => {
+  const rdpText = [
+    "full address:s:win-app.corp.local:3390",
+    "username:s:CORP\\Administrator",
+    "desktopwidth:i:1920",
+    "desktopheight:i:1080",
+    "audiomode:i:0",
+  ].join("\r\n");
+
+  assert.equal(detectVaultImportFormat(rdpText), "rdp");
+  const result = importVaultHostsFromText("rdp", rdpText, { fileName: "WinApp.rdp" });
+  assert.equal(result.hosts.length, 1);
+  assert.equal(result.stats.imported, 1);
+  assert.equal(result.hosts[0].label, "WinApp");
+  assert.equal(result.hosts[0].protocol, "rdp");
+  assert.equal(result.hosts[0].os, "windows");
+  assert.equal(result.hosts[0].hostname, "win-app.corp.local");
+  assert.equal(result.hosts[0].port, 3390);
+  assert.equal(result.hosts[0].username, "Administrator");
+  assert.equal(result.hosts[0].rdpConfig?.domain, "CORP");
+});
+
+test("MobaXterm import parses RDP (type 4) and VNC (type 5) sessions and matches rdp:/vnc: passwords", () => {
+  const masterPassword = "moba-master-pass";
+  const encryptMoba = (plaintext: string): string => {
+    const key = createHash("sha512").update(masterPassword, "utf8").digest().subarray(0, 32);
+    const iv = createCipheriv("aes-256-ecb", key, null).update(Buffer.alloc(16));
+    const cipher = createCipheriv("aes-256-cfb8", key, iv);
+    cipher.setAutoPadding(false);
+    return Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]).toString("base64");
+  };
+
+  const result = importVaultHostsFromText("mobaxterm", [
+    "[Sesspass]",
+    "Administrator@WIN=dummy",
+    "[Passwords]",
+    `rdp3390:CORP\\Administrator@10.0.1.10=${encryptMoba("rdp-pass")}`,
+    `vnc5901:10.0.1.20=${encryptMoba("vnc-pass")}`,
+    "[Bookmarks]",
+    "SubRep=Desktops",
+    "ImgNum=42",
+    "Win Server=#91#4%10.0.1.10%3390%CORP\\Administrator%0%0%0%-1#",
+    "Linux VNC=#107#5%10.0.1.20%5901%-1%0#",
+  ].join("\n"), { masterPassword });
+
+  assert.equal(result.hosts.length, 2);
+  const rdpHost = result.hosts.find((h) => h.protocol === "rdp");
+  const vncHost = result.hosts.find((h) => h.protocol === "vnc");
+  assert.ok(rdpHost);
+  assert.ok(vncHost);
+
+  assert.equal(rdpHost.hostname, "10.0.1.10");
+  assert.equal(rdpHost.port, 3390);
+  assert.equal(rdpHost.username, "Administrator");
+  assert.equal(rdpHost.rdpConfig?.domain, "CORP");
+  assert.equal(rdpHost.os, "windows");
+  assert.equal(rdpHost.password, "rdp-pass");
+  assert.equal(rdpHost.authMethod, "password");
+
+  assert.equal(vncHost.hostname, "10.0.1.20");
+  assert.equal(vncHost.port, 5901);
+  assert.equal(vncHost.username, "");
+  assert.equal(vncHost.password, "vnc-pass");
+  assert.equal(vncHost.authMethod, "password");
 });

@@ -1,5 +1,9 @@
 /* eslint-disable no-undef */
+const { DISK_IO_ASSIGNMENT, PARTITION_IO_ASSIGNMENT, parseDiskIo, diskIoRates, withPartitionIo } = require("./monitorDiskIo.cjs");
+const { sampleSharedStats } = require("./sharedStats.cjs");
+const { GPU_ASSIGNMENT, parseGpuStats, withCachedMonitorGpu, cacheFullGpuStats, startMonitorGpuProbe } = require("./monitorGpuStats.cjs");
 const { executeBoundedSshCommand } = require("../boundedSshExec.cjs");
+const { readLocalSessionCwd } = require("../localSessionCwd.cjs");
 const { listInteractiveShellPids } = require("../sshInteractiveShells.cjs");
 function extraExecUnsupportedError(session) {
   if (!session?.singleChannelSsh) return null;
@@ -102,7 +106,7 @@ function withRemoteWatchdog(command, timeoutMs) {
     // exec replaces the command-substitution shell: without it Bash may
     // report that intermediate PID instead of the watchdog subshell.
     `&& nc_self=$(exec sh -c 'echo $PPID' 2>/dev/null)`,
-    `&& nc_tree=$(ps -e -o pid=,ppid= 2>/dev/null | awk -v root="$$" -v self="$nc_self" '${descendantTreeAwk}')`,
+    `&& nc_tree=$(ps -e -o pid= -o ppid= 2>/dev/null | awk -v root="$$" -v self="$nc_self" '${descendantTreeAwk}')`,
     `&& kill -9 $nc_tree "$$" 2>/dev/null ) </dev/null >/dev/null 2>&1 & nc_watchdog_pid=$!`,
   ].join(' ');
   return [
@@ -112,7 +116,7 @@ function withRemoteWatchdog(command, timeoutMs) {
     // Reap the watchdog's pending `sleep` before killing the subshell: after
     // the subshell is SIGKILLed its children are reparented to init and a
     // PPID walk can no longer find them.
-    'nc_kids=$(ps -e -o pid=,ppid= 2>/dev/null | awk -v root="$nc_watchdog_pid" -v self="-1" \'' +
+    'nc_kids=$(ps -e -o pid= -o ppid= 2>/dev/null | awk -v root="$nc_watchdog_pid" -v self="-1" \'' +
       descendantTreeAwk +
       "')",
     'kill -9 $nc_kids "$nc_watchdog_pid" 2>/dev/null',
@@ -138,6 +142,7 @@ function createSessionOpsApi(ctx) {
       return {
         success: true,
         remoteSshVersion: session.remoteSshVersion || '',
+        singleChannelSsh: session.singleChannelSsh === true,
       };
     }
     
@@ -188,6 +193,7 @@ function createSessionOpsApi(ctx) {
           openingTimeoutMs: 5000,
           runTimeoutMs: 5000,
           maxOutputBytes: 256 * 1024,
+          invalidateOnOpenTimeout: !session.conn,
         });
         return { success: true, stdout, stderr };
       } catch (err) {
@@ -305,6 +311,7 @@ function createSessionOpsApi(ctx) {
           openingTimeoutMs: 8000,
           runTimeoutMs: 8000,
           maxOutputBytes: 10 * 1024 * 1024,
+          invalidateOnOpenTimeout: !session.conn,
         });
         return { success: true, ...parse(stdout) };
       } catch (err) {
@@ -326,6 +333,12 @@ function createSessionOpsApi(ctx) {
         ? Math.min(Math.max(requestedTimeoutMs, 100), 5000)
         : 5000;
       const session = sessions.get(sessionId);
+
+      // Local shells have no SSH exec channel. Read the PTY process cwd so a
+      // stock bash `cd` is recorded for session restore without OSC 7 (#1952).
+      if (session && (session.protocol === "local" || session.type === "local")) {
+        return readLocalSessionCwd(session);
+      }
     
       if (!session || !session.conn) {
         return { success: false, error: 'Session not found or not connected' };
@@ -555,7 +568,7 @@ function createSessionOpsApi(ctx) {
         //      same-uid login shell cwd when allowed.
         //   5. Falls back to the user's home directory if the caller allows it.
         //
-        // Outer `exec sh -s` replaces the login shell (fish/zsh/...) so the
+        // Outer `exec sh -c` replaces the login shell (fish/zsh/...) so the
         // POSIX sh's $PPID is sshd. That pid is exported as NC_SSHD_PPID
         // because the watchdog wrapper would otherwise become $PPID of the
         // inner posixScript (and macOS/BSD have no /proc fallback).
@@ -578,7 +591,7 @@ function createSessionOpsApi(ctx) {
     # different parent) of this exec session, so the sibling search misses it
     # entirely (#1123).
     find_login_shell() {
-      _shell=$(ps -e -o pid=,ppid=,tty=,comm= 2>/dev/null | awk -v pp="$1" -v self="$SELF" '
+      _shell=$(ps -e -o pid= -o ppid= -o tty= -o comm= 2>/dev/null | awk -v pp="$1" -v self="$SELF" '
         function isshell(c) { sub(/^.*\\//, "", c); sub(/^-/, "", c); return c ~ /^(ba|z|fi|k|da|a|c|tc)?sh$/ }
         $1 != self && $2 == pp && isshell($4) {
           if ($3 !~ /^\\?+$/) { print $1; found=1; exit }
@@ -624,10 +637,11 @@ function createSessionOpsApi(ctx) {
     # in stat), i.e. the shell the user is actually typing in. Walking the whole
     # subtree (rather than only direct shell children) lets us follow through
     # non-shell foreground parents like su / sudo, so we read the cwd of the
-    # su'd / sudo'd shell instead of stopping at the login shell (#1065). Falls
-    # back to the login shell when no foreground shell is found.
+    # su'd / sudo'd shell instead of stopping at the login shell (#1065). Prints
+    # nothing when no foreground shell is found; the caller decides whether
+    # ALLOW_LOGIN_FALLBACK permits falling back to the login shell.
     find_active_shell() {
-      ps -e -o pid=,ppid=,stat=,comm= 2>/dev/null | awk -v start="$1" '
+      ps -e -o pid= -o ppid= -o stat= -o comm= 2>/dev/null | awk -v start="$1" '
         { pp[$1]=$2; st[$1]=$3; cm[$1]=$4; ord[NR]=$1 }
         function isshell(c) { sub(/^.*\\//, "", c); sub(/^-/, "", c); return c ~ /^(ba|z|fi|k|da|a|c|tc)?sh$/ }
         function depth(p,   d) { d=0; while (p != "" && d < 64) { if (p == start) return d; p=pp[p]; d++ } return -1 }
@@ -640,7 +654,7 @@ function createSessionOpsApi(ctx) {
             d=depth(p); if (d < 0) continue;
             if (d > best) { best=d; bp=p }
           }
-          print (bp != "" ? bp : start)
+          if (bp != "") print bp
         }
       '
     }
@@ -712,8 +726,11 @@ function createSessionOpsApi(ctx) {
     if [ -n "$login" ]; then
       printf 'NETCATTY_LOGIN_PID=%s\\n' "$login" >&2
       pid=$(find_active_shell "$login")
-      [ -n "$pid" ] || pid="$login"
-      cwd=$(read_shell_cwd "$pid")
+      if [ -z "$pid" ] && [ "$ALLOW_LOGIN_FALLBACK" = "1" ]; then
+        pid="$login"
+      fi
+      cwd=""
+      [ -n "$pid" ] && cwd=$(read_shell_cwd "$pid")
       # The active shell's cwd is only readable for same-uid processes (ptrace
       # perms on /proc, lsof permissions on macOS/BSD), so this unprivileged
       # exec channel cannot read a su'd / sudo'd shell owned by another user.
@@ -743,26 +760,29 @@ function createSessionOpsApi(ctx) {
     home=$(id -P 2>/dev/null | awk -F: 'NR == 1 { print $9; exit }')
     emit_home "$home"
     emit_home "$HOME"
-    exit 1`;
+    exit 1`.replace(/^[ \t]*#[^\n]*\n/gm, "");
+        // Omit explanatory comments before quoting this static probe. Dropbear
+        // closes the entire transport for exec requests over 9000 bytes (#3731).
+        // Preserve the directory checks above to avoid regressing #3493.
         // Capture sshd's pid in the exec'd POSIX sh (`$PPID` is sshd because
         // `exec` replaced the login shell). Do not `exec` the inner posixScript:
         // that would skip the watchdog cleanup after it.
-        const script = `export NC_SSHD_PPID=$PPID; ${withRemoteWatchdog(
-          `sh -c ${quoteShellArg(posixScript)}`,
-          timeoutMs,
-        )}\n`;
+        const cmd = `exec sh -c ${quoteShellArg(
+          `export NC_SSHD_PPID=$PPID; ${withRemoteWatchdog(
+            `sh -c ${quoteShellArg(posixScript)}`,
+            timeoutMs,
+          )}`
+        )}`;
 
-        // Dropbear closes the transport for exec requests over 9000 bytes.
-        void executeBoundedSshCommand(session.conn, "exec sh -s", {
-          onStream: (stream) => stream.end(script),
-          // Do not shorten channel opening: a timeout there invalidates the
-          // shared SSH transport. Only bound the best-effort command itself.
+        void executeBoundedSshCommand(session.conn, cmd, {
+          // Directory tracking is auxiliary work on the terminal transport.
+          // Preserve it on a slow open; the executor fences further probes.
           openingTimeoutMs: 5000,
           runTimeoutMs: timeoutMs,
           maxOutputBytes: 256 * 1024,
           setTimeoutFn: setTimeout,
           clearTimeoutFn: clearTimeout,
-          invalidateOnOpenTimeout: !isTargetedRecovery,
+          invalidateOnOpenTimeout: false,
         }).then(({ stdout, stderr, code }) => {
               if (!isCurrentPwdOwner()) {
                 settle({ success: false, error: 'Session changed during cwd probe' });
@@ -812,7 +832,7 @@ function createSessionOpsApi(ctx) {
         if (session.singleChannelSsh) return null;
         const script = `SELF=$$
     find_login_shell() {
-      ps -e -o pid=,ppid=,tty=,comm= 2>/dev/null | awk -v pp="$1" -v self="$SELF" '
+      ps -e -o pid= -o ppid= -o tty= -o comm= 2>/dev/null | awk -v pp="$1" -v self="$SELF" '
         $1 != self && $2 == pp && $4 ~ /^-?(ba|z|fi|k|da|a)?sh$/ {
           if ($3 != "?") { print $1; found=1; exit }
           if (any == "") any=$1
@@ -820,7 +840,7 @@ function createSessionOpsApi(ctx) {
         END { if (!found && any != "") print any }'
     }
     find_fg_leaf() {
-      ps -e -o pid=,ppid=,stat=,comm= 2>/dev/null | awk -v start="$1" '
+      ps -e -o pid= -o ppid= -o stat= -o comm= 2>/dev/null | awk -v start="$1" '
         { pp[$1]=$2; st[$1]=$3; ord[NR]=$1 }
         function depth(p,  d){ d=0; while(p!="" && d<64){ if(p==start) return d; p=pp[p]; d++ } return -1 }
         END { best=-1; bp=""; for(i=1;i<=NR;i++){ p=ord[i];
@@ -974,7 +994,7 @@ function createSessionOpsApi(ctx) {
         // so that relative paths like "." or "src" are resolved correctly.
         const needsCwdResolve = !dirPath.startsWith('/') && dirPath !== '~' && !dirPath.startsWith('~/');
         const cwdResolveCmd = needsCwdResolve
-          ? `_sc_p=$(ps --ppid $PPID -o pid=,comm= 2>/dev/null | awk -v self=$$ '$1!=self && $2~/^(ba|z|fi|k|da)?sh$/{pid=$1}END{print pid}'); [ -z "$_sc_p" ] && _sc_p=$(ps -e -o pid=,ppid=,comm= 2>/dev/null | awk -v pp=$PPID -v self=$$ '$1!=self && $2==pp && $3~/^(ba|z|fi|k|da)?sh$/{pid=$1}END{print pid}'); [ -n "$_sc_p" ] && { _sc_d=$(readlink /proc/$_sc_p/cwd 2>/dev/null); [ -n "$_sc_d" ] && cd "$_sc_d" 2>/dev/null; }; `
+          ? `_sc_p=$(ps --ppid $PPID -o pid= -o comm= 2>/dev/null | awk -v self=$$ '$1!=self && $2~/^(ba|z|fi|k|da)?sh$/{pid=$1}END{print pid}'); [ -z "$_sc_p" ] && _sc_p=$(ps -e -o pid= -o ppid= -o comm= 2>/dev/null | awk -v pp=$PPID -v self=$$ '$1!=self && $2==pp && $3~/^(ba|z|fi|k|da)?sh$/{pid=$1}END{print pid}'); [ -n "$_sc_p" ] && { _sc_d=$(readlink /proc/$_sc_p/cwd 2>/dev/null); [ -n "$_sc_d" ] && cd "$_sc_d" 2>/dev/null; }; `
           : '';
         const cmd = `${cwdResolveCmd}find ${pathExpr} -mindepth 1 -maxdepth 1 -exec sh -c '
           prefix="$1"
@@ -1013,6 +1033,7 @@ function createSessionOpsApi(ctx) {
           openingTimeoutMs: 3000,
           runTimeoutMs: 3000,
           maxOutputBytes: 1024 * 1024,
+          invalidateOnOpenTimeout: false,
         }).then(({ stdout, stderr: errOut }) => {
             if (settled) return;
             try {
@@ -1060,10 +1081,26 @@ function createSessionOpsApi(ctx) {
     async function getServerStats(event, payload) {
       const { sessionId } = payload;
       const session = sessions.get(sessionId);
+      if (!session) return { success: false, error: 'Session not found or not connected' };
+      return getStatsForContext(session, event, sessionId);
+    }
 
-      if (!session) {
-        return { success: false, error: 'Session not found or not connected' };
+    async function getStatsForContext(session, event, sessionId) {
+      const result = await sampleSharedStats(session, (context) => collectServerStats(context, event, sessionId));
+      const conn = session.conn || session.moshStatsConn || session.etStatsConn;
+      if (!conn || !result.success || !result.stats) return result;
+      if (!session._monitorStats) {
+        cacheFullGpuStats(conn, result.stats);
+        return result;
       }
+      if (!session.singleChannelSsh) {
+        const command = withPosixRemoteWatchdog(`if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then ${GPU_ASSIGNMENT}; echo "GPU:$gpustat"; fi`, 2500);
+        startMonitorGpuProbe(conn, command, {setTimeoutFn:setTimeout,clearTimeoutFn:clearTimeout});
+      }
+      return withCachedMonitorGpu(conn, result);
+    }
+
+    async function collectServerStats(session, event, sessionId) {
       const bastionStatsBlock = extraExecUnsupportedError(session);
       if (bastionStatsBlock) return bastionStatsBlock;
 
@@ -1179,10 +1216,10 @@ function createSessionOpsApi(ctx) {
         `swapused=$(echo "$swapraw" | awk '{for(i=1;i<=NF;i++){if($i=="used"&&$(i+1)=="="){v=$(i+2);m=1;if(v~/G/)m=1024;gsub(/[MmGg]/,"",v);su=v*m}};printf "%.0f",su+0}')`,
         `swapfree=$(echo "$swaptotal $swapused" | awk '{printf "%.0f",$1-$2}')`,
         // Top processes by memory%
-        `procs=$(ps -A -o pid=,%mem=,comm= 2>/dev/null | sort -k2 -rn | head -10 | awk '{gsub(/;/,"_",$3);printf "%s;%.1f;%s,",$1,$2,$3}' | sed 's/,$//')`,
+        `procs=$(ps -A -o pid= -o %mem= -o comm= 2>/dev/null | sort -k2 -rn | head -10 | awk '{gsub(/;/,"_",$3);printf "%s;%.1f;%s,",$1,$2,$3}' | sed 's/,$//')`,
         // Disk: -P keeps a stable six-column POSIX layout on macOS.
         `mounts=$(mount 2>/dev/null || true)`,
-        `disks=$({ printf "%s\n" "$mounts"; printf "__NETCATTY_DF__\n"; df -kP 2>/dev/null; } | awk '$0=="__NETCATTY_DF__"{in_df=1;next} !in_df{if($1~/^\/dev\/disk/&&(index($0,"(apfs,")||index($0,"(apfs)"))){key=$1;sub(/s[0-9].*$/,"",key);capacity[$1]="apfs:" key}next} $1=="Filesystem"{next} index($1,"/dev/")==1{m=$6;if(m=="/"||index(m,"/Volumes/")==1){t=$2/1048576;key=(($1 in capacity)?capacity[$1]:$1);if(key~/^apfs:/){u=($2-$4)/1048576;p=(t>0?int(u*100/t+0.5):0)}else{u=$3/1048576;p=$5;gsub(/%/,"",p)}printf "%s:%.6f:%.6f:%s:%s,",m,u,t,p,key}}' | sed 's/,$//')`,
+        `disks=$({ printf "%s\n" "$mounts"; printf "__NETCATTY_DF__\n"; df -kP 2>/dev/null; } | awk '$0=="__NETCATTY_DF__"{in_df=1;next} !in_df{if(index($1,"/dev/disk")==1&&(index($0,"(apfs,")||index($0,"(apfs)"))){key=$1;sub(/s[0-9].*$/,"",key);capacity[$1]="apfs:" key}next} $1=="Filesystem"{next} index($1,"/dev/")==1{m=$6;if(m=="/"||index(m,"/Volumes/")==1){t=$2/1048576;key=(($1 in capacity)?capacity[$1]:$1);if(key~/^apfs:/){u=($2-$4)/1048576;p=(t>0?int(u*100/t+0.5):0)}else{u=$3/1048576;p=$5;gsub(/%/,"",p)}printf "%s:%.6f:%.6f:%s:%s,",m,u,t,p,key}}' | sed 's/,$//')`,
         // Network: Link# lines only, exclude loopback, detect column shift (no MAC addr → cols shift left)
         `net=$(netstat -ibn 2>/dev/null | awk 'NR==1{for(i=1;i<=NF;i++){if($i=="Ibytes")ib=i;if($i=="Obytes")ob=i}next} ib&&ob&&$1~/^[[:alpha:]]/&&$1!~/^lo/&&$0~/<Link#/{name=$1;gsub(/[*]/,"",name);rx=$(ib)+0;tx=$(ob)+0;if(rx>0||tx>0){seen[name]=rx ":" tx}} END{for(name in seen)printf "%s:%s,",name,seen[name]}' | sed 's/,$//')`,
         `hostname_value=$(hostname 2>/dev/null || uname -n 2>/dev/null || echo "")`,
@@ -1193,7 +1230,7 @@ function createSessionOpsApi(ctx) {
         `uptime=$(awk -v n="$nowsec" -v b="$bootsec" 'BEGIN{if(n>0&&b>0)printf "%.0f",n-b}')`,
         `loadavg=$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk '{print $1" "$2" "$3"}')`,
         `echo "CPU:$cpupct|CORES:$cores|MEMINFO:$memtotal $memfree 0 $memcached $swaptotal $swapfree|PROCS:$procs|DISKS:$disks|NET:$net|HOST:$hostname_value|OS:$osname|KERNEL:$kernel|UPTIME:$uptime|LOAD:$loadavg"`,
-      ].join('; ');
+      ].filter(command => !session._monitorStats || !command.startsWith('procs=')).join('; ');
 
       // Prefer df's filesystem type column so FUSE mounts can be identified
       // even when their source name looks like an ordinary remote path.
@@ -1288,18 +1325,19 @@ function createSessionOpsApi(ctx) {
         `kernel=$(uname -r 2>/dev/null || echo "")`,
         `uptime=$(awk '{printf "%.0f",$1}' /proc/uptime 2>/dev/null || echo "")`,
         `loadavg=$(awk '{print $1" "$2" "$3}' /proc/loadavg 2>/dev/null || echo "")`,
-        // GPU: NVIDIA GPUs expose utilization + VRAM through the driver-bundled
-        // nvidia-smi. Best-effort — empty on hosts without the tool, so the UI
-        // simply hides the GPU chip. Utilization is averaged across GPUs and
-        // VRAM is summed independently; incomplete memory totals remain unknown.
-        // The first GPU's name is kept for the tooltip.
+        // GPU: NVIDIA GPUs expose utilization + VRAM through one bounded
+        // nvidia-smi query. Best-effort — empty on hosts without the tool, so
+        // the UI hides the GPU chip. Utilization is averaged across GPUs and
+        // VRAM is summed independently; the same reply also lists each card.
         // Bound GPU queries independently so a stuck driver cannot stop CPU/memory
         // polling. Hosts without timeout also omit this optional metric.
         // macOS is skipped: powermetrics needs root, which stats must not.
-        `gpustat=$(gpucsv=$(timeout -s KILL 2 nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total,name --format=csv,noheader,nounits 2>/dev/null) && printf '%s\\n' "$gpucsv" | awk -F', *' 'NF >= 4 {g++; if($1 ~ /^[0-9]+$/) {n++; u+=$1} if($2 ~ /^[0-9]+$/) {mu+=$2; uc++} if($3 ~ /^[0-9]+$/) {mt+=$3; tc++} if(name=="") name=$4} END{if(n>0) printf "%.0f %s %s %s", u/n, (uc==g ? sprintf("%.0f",mu) : "N/A"), (tc==g ? sprintf("%.0f",mt) : "N/A"), name}' 2>/dev/null || echo "")`,
+        GPU_ASSIGNMENT,
+        DISK_IO_ASSIGNMENT,
+        PARTITION_IO_ASSIGNMENT,
         // Output all stats (using CPURAW and PERCORERAW instead of CPU and PERCORE)
-        `echo "CPURAW:$cpuraw|CORES:$cores|PERCORERAW:$percoreraw|MEMINFO:$meminfo|PROCS:$procs|NET:$net|GPU:$gpustat|HOST:$hostname_value|OS:$osname|KERNEL:$kernel|UPTIME:$uptime|LOAD:$loadavg"`
-      ].join('; ');
+        `echo "CPURAW:$cpuraw|CORES:$cores|PERCORERAW:$percoreraw|MEMINFO:$meminfo|PROCS:$procs|NET:$net|GPU:$gpustat|DISKIO:$diskio|PARTITIONIO:$partitionio|DISKMOUNTS:$diskmounts|HOST:$hostname_value|OS:$osname|KERNEL:$kernel|UPTIME:$uptime|LOAD:$loadavg"`
+      ].filter(command => !session._monitorStats || (!command.startsWith('procs=') && !command.startsWith('gpustat='))).join('; ');
 
       // Client-side run bound shared by the stats and disk probes; the remote
       // watchdog uses the same value so an abandoned probe self-kills instead
@@ -1329,6 +1367,11 @@ function createSessionOpsApi(ctx) {
         statsRunTimeoutMs,
       );
       const statsExecOptions = {
+        signal: session.statsSignal,
+        invalidateTransportOnAbort: false,
+        // Preserve shared terminal transports; dedicated Mosh/ET companions
+        // still need timeout teardown so their existing recovery can reconnect.
+        invalidateOnOpenTimeout: !session.conn,
         openingTimeoutMs: statsRunTimeoutMs,
         runTimeoutMs: statsRunTimeoutMs,
         maxOutputBytes: 1024 * 1024,
@@ -1356,6 +1399,12 @@ function createSessionOpsApi(ctx) {
       const pingLatencyPromise = sshStatsConn && !pingDisabled && typeof measureSshPingLatency === 'function'
         ? Promise.resolve(measureSshPingLatency(sshStatsConn)).catch(() => null)
         : Promise.resolve(null);
+      // Observe the exec acknowledgement already needed for this sample. This
+      // remains available when global-request keepalives are disabled, without
+      // sending another ping or opening an additional channel/connection.
+      // Keep it separate from the transport RTT: channel setup also includes
+      // remote processing, and shared terminal readers must retain that distinction.
+      let responseLatencyMs = null;
       const formatStatsError = (error) => (
         error?.code === "SSH_EXEC_OPEN_TIMEOUT" || error?.code === "SSH_EXEC_RUN_TIMEOUT"
           ? "Timeout getting server stats"
@@ -1371,7 +1420,13 @@ function createSessionOpsApi(ctx) {
         };
         void (async () => {
           try {
-            const { stdout } = await executeStatsCommand(statsCommand);
+            const responseStartedAt = performance.now();
+            const { stdout } = await executeStatsCommand(statsCommand, {
+              ...statsExecOptions,
+              onStream: () => {
+                if (sshStatsConn) responseLatencyMs = Math.max(0, Math.round(performance.now() - responseStartedAt));
+              },
+            });
             if (settled) return;
             let combinedStdout = String(stdout || '').trim();
             const primaryOutput = combinedStdout.replace(new RegExp(`^${latencyMarker}\\|?`), '');
@@ -1410,6 +1465,9 @@ function createSessionOpsApi(ctx) {
             let swapUsed = null;
             let topProcesses = [];  // Array of { pid, memPercent, command }
             let disks = [];  // Array of { mountPoint, used, total, percent }
+            let diskIo = null;
+            let partitionIo = null;
+            let diskMounts = "";
             let networkInterfaces = [];  // Array of { name, rxBytes, txBytes }
             let hostname = "";
             let osName = "";
@@ -1420,11 +1478,18 @@ function createSessionOpsApi(ctx) {
             let gpuName = null;
             let gpuMemUsed = null;
             let gpuMemTotal = null;
+            let gpus = [];
             for (const part of parts) {
               if (part.startsWith('CPU:')) {
                 // macOS: command reports normalized CPU% directly (no delta needed)
                 const val = parseFloat(part.substring(4).trim());
                 if (!isNaN(val)) cpuDirect = Math.min(100, Math.max(0, Math.round(val)));
+              } else if (part.startsWith('PARTITIONIO:')) {
+                partitionIo = parseDiskIo(part.substring(12));
+              } else if (part.startsWith('DISKMOUNTS:')) {
+                diskMounts = part.substring(11);
+              } else if (part.startsWith('DISKIO:')) {
+                diskIo = parseDiskIo(part.substring(7));
               } else if (part.startsWith('CPURAW:')) {
                 const rawParts = part.substring(7).trim().split(/\s+/);
                 if (rawParts.length >= 2) {
@@ -1547,27 +1612,7 @@ function createSessionOpsApi(ctx) {
                   }
                 }
               } else if (part.startsWith('GPU:')) {
-                // Linux: "<avgUtil> <sumMemUsed> <sumMemTotal> <first GPU name>"
-                const gpuStr = part.substring(4).trim();
-                if (gpuStr && gpuStr !== '') {
-                  const gpuFields = gpuStr.split(/\s+/);
-                  const util = parseInt(gpuFields[0], 10);
-                  if (!isNaN(util)) {
-                    gpu = Math.min(100, Math.max(0, util));
-                    if (gpuFields.length >= 2) {
-                      const memUsed = parseInt(gpuFields[1], 10);
-                      if (!isNaN(memUsed)) gpuMemUsed = memUsed;
-                    }
-                    if (gpuFields.length >= 3) {
-                      const memTotal = parseInt(gpuFields[2], 10);
-                      if (!isNaN(memTotal)) gpuMemTotal = memTotal;
-                    }
-                    if (gpuFields.length >= 4) {
-                      const name = gpuFields.slice(3).join(' ').trim();
-                      if (name) gpuName = name;
-                    }
-                  }
-                }
+                ({gpu,gpuName,gpuMemUsed,gpuMemTotal,gpus}=parseGpuStats(part));
               } else if (part.startsWith('HOST:')) {
                 hostname = part.substring(5).trim();
               } else if (part.startsWith('OS:')) {
@@ -1591,6 +1636,11 @@ function createSessionOpsApi(ctx) {
               }
             }
     
+            const diskRates = diskIoRates(diskIo, session.prevDiskIo);
+            session.prevDiskIo = diskIo;
+            disks = withPartitionIo(disks, diskMounts, partitionIo, session.prevPartitionIo);
+            session.prevPartitionIo = partitionIo;
+
             // Calculate network speed based on previous reading
             const now = Date.now();
             const prevNet = session.prevNetStats || { interfaces: [], timestamp: 0 };
@@ -1720,6 +1770,7 @@ function createSessionOpsApi(ctx) {
                 gpuName,       // First GPU name (tooltip), null when unavailable
                 gpuMemUsed,    // Summed VRAM used in MB, null when unavailable
                 gpuMemTotal,   // Summed VRAM total in MB, null when unavailable
+                gpus,          // Per-GPU index, name, utilization, and VRAM in MB
                 memTotal,      // Total memory in MB
                 memUsed,       // Used memory in MB (excluding buffers/cache)
                 memFree,       // Free memory in MB
@@ -1732,9 +1783,12 @@ function createSessionOpsApi(ctx) {
                 diskUsed,      // Disk used in GB for root partition (backward compat)
                 diskTotal,     // Total disk in GB for root partition (backward compat)
                 disks,         // Array of all mounted disks
+                ...diskRates,  // Aggregate physical-device I/O; null until two valid Linux samples
+                networkReady: prevNet.timestamp > 0 && prevNet.interfaces.length > 0,
                 netRxSpeed,    // Total network receive speed (bytes/sec)
                 netTxSpeed,    // Total network transmit speed (bytes/sec)
-                latencyMs,      // TCP connection establishment latency to the SSH endpoint (ms)
+                latencyMs,      // SSH transport ping on the existing session (ms); never a second TCP dial (#3630)
+                responseLatencyMs, // Existing stats exec acknowledgement (ms), including remote channel setup
                 netInterfaces, // Per-interface network stats
                 hostname,
                 osName,
@@ -1783,6 +1837,7 @@ function createSessionOpsApi(ctx) {
       restoreRemoteModes,
       listSessionDir,
       getServerStats,
+      getStatsForContext,
       setSessionEncoding,
     };
   }

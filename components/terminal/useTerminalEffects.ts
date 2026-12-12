@@ -1,5 +1,7 @@
+import { refreshObservedTerminalDirectory } from '../../application/state/terminalDirectoryRegistry';
 /* eslint-disable @typescript-eslint/no-explicit-any, react-hooks/exhaustive-deps */
 import { useRef } from 'react';
+import { publishTerminalSelectionTarget } from '../../infrastructure/plugins/terminalSelectionRegistry';
 import type { TerminalSettings } from '../../types';
 import { publishPluginTerminalRuntimeLifecycleEvent } from '../../application/state/pluginTerminalRuntimeLifecycle';
 import { markTerminalCommandCompletionPending } from './runtime/promptLineBreak';
@@ -63,12 +65,10 @@ import {
   isTerminalCloseGenerationCurrent,
   resolveConnectionLogCapturePayload,
   scheduleTerminalCloseTeardown,
+  scheduleTerminalCloseForGeneration,
   serializeTerminalCloseFallback,
 } from './runtime/terminalCloseCapture';
-import {
-  CONNECTION_PROGRESS_START,
-  advanceIndeterminateConnectionProgress,
-} from './connectionProgress';
+import { CONNECTION_PROGRESS_START } from './connectionProgress';
 import {
   getConnectionTimeoutMs,
   resolveActiveConnectionTimeoutHost,
@@ -213,7 +213,9 @@ export function resolveSelectionOverlayPosition(term: any, container: HTMLElemen
 }
 
 export function useTerminalEffects(ctx: TerminalEffectsContext) {
-  const { CONNECTION_TIMEOUT, Error, XTERM_PERFORMANCE_CONFIG, applyUserCursorPreference, applyUserCursorWidthPreference, shouldApplyUserCursorPreference, auth, autocompleteCloseRef, autocompleteInputRef, autocompleteKeyEventRef, autocompleteRepositionRef, captureTerminalLogData, chainHosts, chainProgress, clearTerminalCwd, commandBufferRef, connectionLogBufferRef, containerRef, createPromptLineBreakState, createReplaySafeTerminalLogSanitizer, createXTermRuntime, deferTerminalResizeRef, disableTerminalFontZoomRef, effectiveFontSize, effectiveFontWeight, effectiveTheme, error, executeSnippetCommand, finalizeTerminalLogData, fitAddonRef, fontFamilyId, fontSize, fontWeightFixupDoneRef, forceCloseHibernatedSession, forceSyncRenderAfterResize, handleOsc52ReadRequest, handleTerminalDataCaptureOnce, hasConnectedRef, hasRuntimeRef, host, hotkeySchemeRef, hibernatedRef, identities, inWorkspace, isBootActiveRef, bootEpochRef, isBroadcastEnabledRef, broadcastPasswordBypassRef, isComposeBarOpen, isConnectionAwaitingUserInput, isConnectionPastTcpDial, isFocusMode, isFocused, isLocalConnection, isNetworkDevice, isResizing, isRestoringSelectionRef, isSearchOpen, isSerialConnection, isVisible, isVisibleRef, keyBindingsRef, keys, kittyKeyboardProtocolEnabledForSession, knownCwdRef, lastFittedSizeRef, lastToastedErrorRef, logger, mouseTrackingRef, needsHostKeyVerification, onBroadcastInputRef, onBroadcastInterruptPriorityChange, onCommandExecuted, onCommandSubmitted, onHotkeyActionRef, onOpenExternalError, onOutputTriggerUserInputRef, onPluginRuntimeCwdChange, onSnippetExecutorChange, onTerminalCwdChange, onTerminalTitleChange, onTerminalBell, onTerminalFontSizeChange, paneLayoutKey, passwordPromptActiveRef, pendingAuthRef, pendingOutputScrollRef, pluginDecorationRules, pluginTerminalLifecycle, pluginTerminalProviderRevision, isPluginTerminalProviderAvailable, requestPluginTerminalProviders, prepareRestoredReconnect, prepareInitialCwdIntent, prevIsResizingRef, promptLineBreakStateRef, resizeSession, resolveHostAuth, resolvedFontFamily, safeFit, scriptRecorderRef, searchAddonRef, serialConfig, serialLineBufferRef, serializeAddonRef, sessionId, sessionRef, sessionStarters, setError, setHasMouseTracking, setIsCancelling, setIsDisconnectedDialogDismissed, requestSearchFocus, setNeedsHostKeyVerification, setPendingHostKeyInfo, setPendingHostKeyRequestId, setProgressLogs, setProgressValue, setShowLogs, setStatus, setTimeLeft, shouldEnableNativeUserInputAutoScroll, shouldProbeSessionCwd, shouldStartTerminalBackend, attachExistingSession, attachAuthorization, attachHomeWebContentsIdRef, onSnippetShortkeyRef, snippetsRef, splitResizeActive, status, statusRef, sudoAutofillRef, t, teardown, telnetLocalEchoRef, termRef, terminalAltKeyOptions, terminalBackend, terminalContextActionsRef, terminalCwdTracker, terminalDataCapturedRef, terminalLogSanitizerRef, terminalOutputHistory, terminalSettings, terminalSettingsRef, terminalTitleRef, toHostKeyInfo, toast, updateStatus, useEffect, useLayoutEffect, xtermRuntimeRef, zmodem, zmodemToastedRef, restoreState, vaultInitialized } = ctx;
+  const { CONNECTION_TIMEOUT, Error, XTERM_PERFORMANCE_CONFIG, applyUserCursorPreference, applyUserCursorWidthPreference, shouldApplyUserCursorPreference, auth, autocompleteCloseRef, autocompleteInputRef, autocompleteKeyEventRef, autocompleteRepositionRef, captureTerminalLogData, chainHosts, chainProgress, clearTerminalCwd, commandBufferRef, connectionLogBufferRef, containerRef, createPromptLineBreakState, createReplaySafeTerminalLogSanitizer, createXTermRuntime, deferTerminalResizeRef, disableTerminalFontZoomRef, effectiveFontSize, effectiveFontWeight, effectiveTheme, error, executeSnippetCommand, finalizeTerminalLogData, fitAddonRef, fontFamilyId, fontSize, fontWeightFixupDoneRef, forceCloseHibernatedSession, forceSyncRenderAfterResize, handleOsc52ReadRequest, handleOscExternalEditorRequest, handleTerminalDataCaptureOnce, hasConnectedRef, hasRuntimeRef, host, hotkeySchemeRef, hibernatedRef, identities, inWorkspace, isBootActiveRef, bootEpochRef, isBroadcastEnabledRef, broadcastPasswordBypassRef, isComposeBarOpen, isConnectionAwaitingUserInput, isConnectionPastTcpDial, isWaitingForAutoReconnect, isFocusMode, isFocused, isLocalConnection, isNetworkDevice, isResizing, isRestoringSelectionRef, isSearchOpen, isSerialConnection, isVisible, isVisibleRef, keyBindingsRef, keys, kittyKeyboardProtocolEnabledForSession, knownCwdRef, lastFittedSizeRef, lastToastedErrorRef, logger, mouseTrackingRef, needsHostKeyVerification, onBroadcastInputRef, onBroadcastInterruptPriorityChange, onCommandExecuted, onCommandSubmitted, onHotkeyActionRef, onOpenExternalError, onOutputTriggerUserInputRef, onPluginRuntimeCwdChange, onSnippetExecutorChange, onTerminalCwdChange, onTerminalTitleChange, onTerminalBell, onTerminalFontSizeChange, paneLayoutKey, passwordPromptActiveRef, pendingAuthRef, pendingOutputScrollRef, pluginDecorationRules, pluginTerminalLifecycle, pluginTerminalProviderRevision, isPluginTerminalProviderAvailable, requestPluginTerminalProviders, prepareRestoredReconnect, prepareInitialCwdIntent, prevIsResizingRef, promptLineBreakStateRef, resizeSession, resolveHostAuth, resolvedFontFamily, safeFit, scriptRecorderRef, searchAddonRef, serialConfig, serialLineBufferRef, serializeAddonRef, sessionId, sessionRef, sessionStarters, setError, setHasMouseTracking, setIsCancelling, setIsDisconnectedDialogDismissed, requestSearchFocus, setNeedsHostKeyVerification, setPendingHostKeyInfo, setPendingHostKeyRequestId, setProgressLogs, setProgressValue, setShowLogs, setStatus, setConnectionDeadlineAt, shouldEnableNativeUserInputAutoScroll, shouldProbeSessionCwd, shouldStartTerminalBackend, attachExistingSession, attachAuthorization, attachHomeWebContentsIdRef, onSnippetShortkeyRef, snippetsRef, splitResizeActive, status, statusRef, sudoAutofillRef, t, teardown, telnetLocalEchoRef, termRef, terminalAltKeyOptions, terminalBackend, terminalContextActionsRef, terminalCwdTracker, terminalDataCapturedRef, terminalLogSanitizerRef, terminalOutputHistory, terminalSettings, terminalSettingsRef, terminalTitleRef, toHostKeyInfo, toast, updateStatus, useEffect, useLayoutEffect, xtermRuntimeRef, zmodem, zmodemToastedRef, restoreState, vaultInitialized } = ctx;
+  const archiveHostRef = useRef(host);
+  archiveHostRef.current = host;
   const effectiveTerminalProtocol = resolveEffectiveTerminalProtocol(host);
   const hibernateHiddenTabs = resolveTerminalHibernateEnabledForProtocol(
     terminalSettings,
@@ -229,9 +231,22 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
     publishPluginTerminalRuntimeLifecycleEvent(pluginTerminalLifecycle, 'commandSubmitted');
     void xtermRuntimeRef.current?.pluginProviderHost?.commandSubmitted(args[0]);
   };
+  // The xterm runtime captures this callback at boot. Read the latest layer
+  // handler through a ref so a prompt-return refresh sees the current
+  // restore-cwd setting (#1952).
+  const onCommandSettledRef = useRef(ctx.onCommandSettled);
+  onCommandSettledRef.current = ctx.onCommandSettled;
   const pluginAwareOnCommandCompleted = () => {
     publishPluginTerminalRuntimeLifecycleEvent(pluginTerminalLifecycle, 'commandCompleted');
+    refreshObservedTerminalDirectory(sessionId);
     void xtermRuntimeRef.current?.pluginProviderHost?.commandCompleted();
+    // Stock local shells update cwd when the command finishes, which can be
+    // long after the 150ms post-submit probe. Prompt return (and OSC 133)
+    // already call this hook; re-run the probe then. Empty command text keeps
+    // coding-CLI detection from treating the refresh as a new launch.
+    if (isLocalConnection) {
+      onCommandSettledRef.current?.("", host.id, host.label, sessionId);
+    }
   };
   const isRendererActive = isVisible || !hibernateHiddenTabs;
   const isRendererActiveRef = useRef(isRendererActive);
@@ -502,6 +517,7 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
         searchAddonRef.current = null;
         hasRuntimeRef.current = false;
         previousCursorPreferenceRef.current = null;
+        publishTerminalSelectionTarget();
       }
       try {
         runtime.dispose();
@@ -517,6 +533,7 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
         const runtime = createXTermRuntime({
           container: containerRef.current,
           host,
+          getHost: () => archiveHostRef.current,
           fontFamilyId,
           resolvedFontFamily,
           fontSize,
@@ -559,6 +576,7 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
           promptLineBreakStateRef,
           scriptRecorderRef,
           passwordPromptActiveRef,
+          isPromptSecurityAlternateScreenActive: ctx.isPromptSecurityAlternateScreenActive,
           allowHostStyleGreaterThanPrompt: isNetworkDevice,
           onOutputTriggerUserInputRef,
           sudoAutofillRef,
@@ -597,6 +615,7 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
             });
           },
           onOsc52ReadRequest: handleOsc52ReadRequest,
+          onOscExternalEditorRequest: handleOscExternalEditorRequest,
           // Autocomplete integration
           onAutocompleteKeyEvent: (e: KeyboardEvent) => autocompleteKeyEventRef.current?.(e) ?? true,
           onAutocompleteInput: (data: string) => autocompleteInputRef.current?.(data),
@@ -606,6 +625,7 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
           // Defer WebGL context creation for panes that mount hidden (e.g. the
           // background tabs of a batch connect) until they first become visible.
           initiallyVisible: isRendererActive,
+          isPaneVisibleRef: isVisibleRef,
         });
 
         if (disposed) {
@@ -624,6 +644,7 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
         serializeAddonRef.current = runtime.serializeAddon;
         searchAddonRef.current = runtime.searchAddon;
         hasRuntimeRef.current = true;
+        publishTerminalSelectionTarget();
         // Runtime construction already applied the current cursor shape and blink
         // settings. Publishing records that snapshot so a first width-only update
         // cannot clear a DEC/vi cursor-style override emitted after boot.
@@ -700,11 +721,18 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
             if (!snap?.success) {
               throw new Error(snap?.error || "Failed to capture terminal snapshot");
             }
+            // Restore the active connection policy before the attached session
+            // accepts input. Saved host changes still require a reconnect.
+            if (typeof snap.perCharacterInput === "boolean") {
+              runtime.restorePerCharacterInput(snap.perCharacterInput);
+            }
             if (typeof snap.kittyKeyboardProtocolEnabled === "boolean") {
               runtime.setKittyKeyboardProtocolEnabled(snap.kittyKeyboardProtocolEnabled);
             }
             if (typeof snap.passwordPromptActive === "boolean") {
               passwordPromptActiveRef.current = snap.passwordPromptActive;
+              // Same conservative restore as the home apply-snapshot path.
+              if (snap.passwordPromptActive) passwordPromptActiveRef.source = "explicit";
             }
             if (snap.cwd !== undefined) {
               const cwd = terminalCwdTracker.setRendererCwd(snap.cwd, "snapshot");
@@ -742,6 +770,16 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
             terminalLogSanitizerRef.current = createReplaySafeTerminalLogSanitizer({
               alternateScreenActive: isTerminalAlternateScreenActive(term),
             });
+            // If an earlier popup crashed before restoring output to home,
+            // replay its retained delta into both xterm and the log buffer.
+            if (typeof snap.pendingReplay === "string" && snap.pendingReplay.length > 0) {
+              captureTerminalLogData(snap.pendingReplay);
+              try {
+                await new Promise<void>((resolve) => term.write(snap.pendingReplay!, resolve));
+              } catch (replayErr) {
+                logger.warn("Failed to write pending detached replay to popup terminal", replayErr);
+              }
+            }
 
             const rebind = await terminalBackend.rebindSessionOutput?.(
               sessionId,
@@ -763,8 +801,14 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
               return;
             }
             if (!rebind?.success) {
+              const attachError = rebind?.error || "Failed to attach to session";
               outputPauseLease.release();
-              setError(rebind?.error || "Failed to attach to session");
+              void terminalBackend.reportAttachFailed?.(
+                sessionId,
+                attachAuthorization || "",
+                attachError,
+              );
+              setError(attachError);
               updateStatus("disconnected");
               isBootActiveRef.current = false;
               return;
@@ -781,6 +825,7 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
             }
             // Resume only after the popup has subscribed to the live session.
             outputPauseLease.release();
+            void terminalBackend.reportAttachReady?.(sessionId, attachAuthorization || "");
             hasConnectedRef.current = true;
             updateStatus("connected");
             setTimeout(() => {
@@ -813,8 +858,14 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
               outputPauseLease.release();
             }
             if (disposed) return;
+            const attachError = attachErr instanceof Error ? attachErr.message : String(attachErr);
             logger.error("Failed to attach existing session", attachErr);
-            setError(attachErr instanceof Error ? attachErr.message : String(attachErr));
+            void terminalBackend.reportAttachFailed?.(
+              sessionId,
+              attachAuthorization || "",
+              attachError,
+            );
+            setError(attachError);
             updateStatus("disconnected");
           }
           isBootActiveRef.current = false;
@@ -900,42 +951,60 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
       bootAbort.abort();
       isBootActiveRef.current = false;
       if (hibernatedRef?.current) {
-        forceCloseHibernatedSession?.();
-        disposeOwnedRuntime();
+        const pendingClose = forceCloseHibernatedSession?.() as void | Promise<void>;
+        if (pendingClose && typeof pendingClose.then === "function") {
+          void pendingClose.finally(() => {
+            disposeOwnedRuntime();
+          });
+        } else {
+          disposeOwnedRuntime();
+        }
         return;
       }
 
-      // A boot that never reached "connected" has nothing worth capturing, and
-      // the teardown below awaits terminal drain plus serialization before it
-      // closes anything. Tell the main process now so it can abort the pending
-      // boot (passphrase prompt, TCP dial) for this epoch instead of letting it
+      // Never-connected logs are captured at explicit session close, including
+      // empty buffers. Runtime cleanup alone must not end an open log.
+      // Cancel the pending backend boot after giving an immediate
+      // remount a chance to replace this generation, instead of letting it
       // finish against a pane that is already gone. Attached popups never own
       // the backend session (skip closeSession) but still sync-dispose xterm.
       if (!hasConnectedRef.current) {
         if (!attachExistingSession) {
-          try {
-            const closeResult = terminalBackend.closeSession(
-              sessionRef.current ?? sessionId,
-              { bootEpoch: bootEpochRef ? bootEpochRef.current : undefined },
-            );
-            void Promise.resolve(closeResult).catch((err: unknown) => {
+          const closingBootEpoch = bootEpochRef ? bootEpochRef.current : undefined;
+          // StrictMode can remount this pane before a backend boot starts.
+          // Abort/dispose immediately, but do not report that remount as a tab close.
+          scheduleTerminalCloseForGeneration(closeGeneration, () => terminalBootCloseGenerationRef.current, () => {
+            try {
+              const closeResult = terminalBackend.closeSession(
+                sessionRef.current ?? sessionId,
+                { bootEpoch: closingBootEpoch },
+              );
+              void Promise.resolve(closeResult).catch((err: unknown) => {
+                logger.warn("Failed to cancel pending terminal boot on unmount", err);
+              });
+            } catch (err) {
               logger.warn("Failed to cancel pending terminal boot on unmount", err);
-            });
-          } catch (err) {
-            logger.warn("Failed to cancel pending terminal boot on unmount", err);
-          }
+            }
+          });
         }
         disposeOwnedRuntime();
         return;
       }
 
-      const persistCloseCapture = (data: string, source: string, dataLength: number) => {
+      const persistCloseCapture = async (data: string, source: string, dataLength: number) => {
         logger.info("[Terminal] Capturing data on unmount", {
           sessionId,
           source,
           dataLength,
         });
-        handleTerminalDataCaptureOnce(sessionId, data, { finalized: true });
+        const pendingCapture: unknown = handleTerminalDataCaptureOnce(sessionId, data, { finalized: true });
+        if (
+          pendingCapture !== undefined
+          && pendingCapture !== null
+          && typeof (pendingCapture as Promise<void>).then === "function"
+        ) {
+          await (pendingCapture as Promise<void>);
+        }
       };
 
       const term = termRef.current;
@@ -974,7 +1043,7 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
           ? resolveConnectionLogCapturePayload(finalizeTerminalLogData)
           : null;
         if (connectionLogPayload) {
-          persistCloseCapture(
+          await persistCloseCapture(
             connectionLogPayload.data,
             connectionLogPayload.source,
             connectionLogPayload.data.length,
@@ -1001,7 +1070,7 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
               return;
             }
             if (payload) {
-              persistCloseCapture(payload.data, payload.source, payload.data.length);
+              await persistCloseCapture(payload.data, payload.source, payload.data.length);
             }
             ownedRuntime = null;
             scheduleTerminalCloseTeardown(teardown);
@@ -1056,6 +1125,7 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
       needsHostKeyVerification: Boolean(needsHostKeyVerification),
       isConnectionAwaitingUserInput: Boolean(isConnectionAwaitingUserInput),
       isConnectionPastTcpDial: Boolean(isConnectionPastTcpDial),
+      isWaitingForAutoReconnect: Boolean(isWaitingForAutoReconnect),
     };
     if (!shouldRunConnectionTimeout(timeoutState)) return;
 
@@ -1070,10 +1140,11 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
       tcpConnectTimeoutMs: hostConnectionTimeouts.tcpConnectTimeoutSeconds * 1000,
       authReadyTimeoutMs: hostConnectionTimeouts.authReadyTimeoutSeconds * 1000,
     }) || CONNECTION_TIMEOUT;
-    setTimeLeft(connectionTimeout / 1000);
-    const countdown = setInterval(() => {
-      setTimeLeft((prev) => (prev > 0 ? prev - 1 : 0));
-    }, 1000);
+    // Publish only the deadline: the connection dialog animates the
+    // indeterminate progress and counts down locally (connectionTicker.ts).
+    // Ticking 200 ms / 1 s intervals here re-rendered Terminal + TerminalView
+    // ~6 times a second per connecting session, hidden tabs included.
+    setConnectionDeadlineAt(Date.now() + connectionTimeout);
 
     const timeout = setTimeout(() => {
       setError("Connection timed out. Please try again.");
@@ -1081,17 +1152,12 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
       setProgressLogs((prev) => [...prev, "Connection timed out."]);
     }, connectionTimeout);
 
-    const prog = setInterval(() => {
-      setProgressValue(advanceIndeterminateConnectionProgress);
-    }, 200);
-
     return () => {
-      clearInterval(countdown);
       clearTimeout(timeout);
-      clearInterval(prog);
+      setConnectionDeadlineAt(null);
     };
      
-  }, [status, auth.needsAuth, host.protocol, host.hostname, host.moshEnabled, host.etEnabled, host.sshTcpConnectTimeoutSeconds, host.sshAuthReadyTimeoutSeconds, chainHosts, chainProgress?.currentHop, chainProgress?.connectionPhase, isLocalConnection, isSerialConnection, needsHostKeyVerification, isConnectionAwaitingUserInput, isConnectionPastTcpDial]);
+  }, [status, auth.needsAuth, host.protocol, host.hostname, host.moshEnabled, host.etEnabled, host.sshTcpConnectTimeoutSeconds, host.sshAuthReadyTimeoutSeconds, chainHosts, chainProgress?.currentHop, chainProgress?.connectionPhase, isLocalConnection, isSerialConnection, needsHostKeyVerification, isConnectionAwaitingUserInput, isConnectionPastTcpDial, isWaitingForAutoReconnect]);
 
 
   useEffect(() => {
@@ -1281,7 +1347,10 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
       const timerId = setTimeout(() => {
         layoutRecoveryTimersRef.current = layoutRecoveryTimersRef.current.filter((id) => id !== timerId);
         if (!isVisibleRef.current) return;
-        runImmediateRefit({ force: true, repeatOnNextFrame: false });
+        // Follow-up settling timers only need to refit and sync PTY size if the
+        // container dimensions or display DPR actually changed after the initial pass.
+        if (delayMs > 0 && currentContainerSizeAlreadyFit()) return;
+        runImmediateRefit({ force: delayMs === 0, repeatOnNextFrame: false });
         finishLayoutRecoveryAfterFit();
       }, delayMs);
       layoutRecoveryTimersRef.current.push(timerId);
@@ -1300,7 +1369,12 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
       applyUserCursorBlinkPreference(term, terminalSettingsRef.current);
       if (hasOpenAppDialog()) return;
       term.focus();
-      scheduleLayoutRecoveryRefit([0, 100]);
+      // Tab focus retries do not imply a lost renderer or a changed layout.
+      // Leave explicit app-resume/fullscreen recovery timers untouched when
+      // these bounds are already fitted, or recovery is still settling.
+      if (!currentContainerSizeAlreadyFit() && layoutRecoveryTimersRef.current.length === 0) {
+        scheduleLayoutRecoveryRefit([0, 100]);
+      }
     };
 
     window.addEventListener(TERMINAL_SESSION_RESTORE_FOCUS_EVENT, handleRestoreFocus);
@@ -1315,13 +1389,28 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
     lastCommittedVisibleLayoutKeyRef.current = paneLayoutKey;
   };
 
+  const getCurrentDevicePixelRatio = () => (
+    typeof window !== 'undefined'
+    && typeof window.devicePixelRatio === 'number'
+    && window.devicePixelRatio > 0
+      ? window.devicePixelRatio
+      : 1
+  );
+
   const currentContainerSizeAlreadyFit = () => {
     const container = containerRef.current;
     const lastSize = lastFittedSizeRef.current;
     if (!container || !lastSize) return false;
     const width = container.clientWidth;
     const height = container.clientHeight;
-    return width > 0 && height > 0 && lastSize.width === width && lastSize.height === height;
+    const dpr = getCurrentDevicePixelRatio();
+    return (
+      width > 0
+      && height > 0
+      && lastSize.width === width
+      && lastSize.height === height
+      && (lastSize.dpr ?? 1) === dpr
+    );
   };
 
   const getHiddenDurationMs = () => (
@@ -1370,12 +1459,18 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
 
   const recoverTerminalAfterBecomeVisible = () => {
     flushTerminalWritesAfterBecomeVisible();
+    // A hidden pane can become visible before its asynchronous boot completes.
+    // Do not claim recovery until there is a runtime for the delayed pass to use.
+    if (!termRef.current || !xtermRuntimeRef.current) return;
 
     if (
       getHiddenDurationMs() < CSS_ONLY_TAB_REVEAL_MAX_HIDDEN_MS
       && currentContainerSizeAlreadyFit()
     ) {
       lastWebglRecoveryLayoutKeyRef.current = paneLayoutKey;
+      // Even a short hide can cost the renderer: Chromium reclaims a hidden
+      // pane's WebGL context when it runs short. No-op while it is still live.
+      xtermRuntimeRef.current?.ensureWebglRenderer();
       flushPendingOutputScroll();
       commitVisibleLayout();
       return;
@@ -1399,6 +1494,12 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
     commitVisibleLayout();
     scheduleLayoutRecoveryRefit([100, 350]);
   };
+
+  // Lets the WebGL context budget note when this pane was hidden, so a pane
+  // that stays hidden can give its renderer up while the budget is over.
+  useLayoutEffect(() => {
+    xtermRuntimeRef.current?.syncPaneVisibility();
+  }, [isVisible]);
 
   // Refit synchronously when a split pane becomes visible or its bounds change.
   // Tab switches hide inactive panes without resizing xterm; becoming visible
@@ -1446,20 +1547,17 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
   useEffect(() => {
     if (!isVisible) return;
 
-    const hiddenMs = hiddenAtRef.current
-      ? Date.now() - hiddenAtRef.current
-      : Number.POSITIVE_INFINITY;
     hiddenAtRef.current = null;
 
-    if (
-      lastWebglRecoveryLayoutKeyRef.current === paneLayoutKey
-      && hiddenMs < CSS_ONLY_TAB_REVEAL_MAX_HIDDEN_MS
-    ) {
+    // The layout effect already recovers long hides as well as short ones.
+    // Repeating it here discards the freshly populated, potentially shared atlas.
+    if (lastWebglRecoveryLayoutKeyRef.current === paneLayoutKey) {
       flushPendingOutputScroll();
       return;
     }
 
     const timer = setTimeout(() => {
+      if (!isVisibleRef.current || !termRef.current || !xtermRuntimeRef.current) return;
       lastWebglRecoveryLayoutKeyRef.current = paneLayoutKey;
       // A pane that mounted hidden deferred its WebGL renderer; create it now
       // that it's visible (no-op if already active or WebGL is disabled).
@@ -1670,14 +1768,16 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
     // Fit twice: once after initial layout (100ms) and again after layout settles
     // (350ms) to handle race conditions during split operations where the container
     // dimensions may not be final on the first pass.
-    const timer1 = setTimeout(() => {
+    const refitSettledLayout = () => {
+      // Keep checking for late split/layout changes, but an unchanged tab does
+      // not need another forced fit (which clears its glyph atlas even when
+      // the row/column count is unchanged).
+      if (!isVisibleRef.current || currentContainerSizeAlreadyFit()) return;
       safeFit({ requireVisible: true });
       finishLayoutRecoveryAfterFit();
-    }, 100);
-    const timer2 = setTimeout(() => {
-      safeFit({ force: true, requireVisible: true });
-      finishLayoutRecoveryAfterFit();
-    }, 350);
+    };
+    const timer1 = setTimeout(refitSettledLayout, 100);
+    const timer2 = setTimeout(refitSettledLayout, 350);
     return () => { clearTimeout(timer1); clearTimeout(timer2); };
   }, [inWorkspace, isVisible]);
 
@@ -1922,11 +2022,14 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
   useEffect(() => {
     if (!isVisible) return;
 
-    const recoverWebglRendererOnAppResume = () => {
-      xtermRuntimeRef.current?.ensureWebglRenderer();
-    };
+    let wasDocumentHidden = document.visibilityState !== 'visible';
+
+    const recoverWebglRendererOnAppResume = (): boolean => (
+      xtermRuntimeRef.current?.ensureWebglRenderer() === true
+    );
 
     const recoverTerminalOnAppResume = () => {
+      wasDocumentHidden = false;
       const term = termRef.current;
       if (term) {
         syncOutputPressureVisibility();
@@ -1941,6 +2044,7 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
 
     const handleVisibilityChange = () => {
       if (document.visibilityState !== 'visible') {
+        wasDocumentHidden = true;
         syncOutputPressureVisibility();
         return;
       }
@@ -1948,7 +2052,28 @@ export function useTerminalEffects(ctx: TerminalEffectsContext) {
     };
 
     const handleWindowFocus = () => {
-      recoverTerminalOnAppResume();
+      if (wasDocumentHidden || document.visibilityState !== 'visible') {
+        recoverTerminalOnAppResume();
+        return;
+      }
+      const term = termRef.current;
+      if (term) {
+        syncOutputPressureVisibility();
+        cancelScheduledUnfocusedRepaint(term);
+        flushPendingTerminalWritesOnResume(term);
+      }
+      flushPendingOutputScroll();
+      // macOS Spaces or display wake can evict WebGL without firing
+      // visibilitychange. If ensureWebglRenderer had to recreate the context
+      // (or container bounds/DPR changed), still run full repaint/recovery.
+      const recreatedWebgl = recoverWebglRendererOnAppResume();
+      if (!recreatedWebgl && currentContainerSizeAlreadyFit()) {
+        return;
+      }
+      if (term) {
+        forceTerminalRepaintBypassingAnimationFrame(term);
+      }
+      scheduleLayoutRecoveryRefit([0, 100, 300]);
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);

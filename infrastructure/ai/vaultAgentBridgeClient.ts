@@ -1,7 +1,14 @@
 import { readScreenContext } from "../scripts/screenSnapshotRegistry";
+import {
+  captureRemoteDesktopFrame,
+  getCapturedRemoteDesktopFrame,
+  normalizeRemoteDesktopQuality,
+  parseFlatRemoteDesktopCropParams,
+} from "../remoteDesktop/remoteDesktopSnapshotRegistry";
 import { normalizeTerminalContextRange } from "../../domain/terminalContextRead";
 import { resolveHostOs } from '../../domain/host';
 import { isSavedVaultHost } from '../../domain/ephemeralHosts';
+import { normalizeGroupTargetPath } from '../../domain/hostGroupPathMutations';
 import type { GroupConfig, Host, Identity, KnownHost, ManagedSource, PortForwardingRule, ProxyProfile, Snippet, SSHKey, TerminalSettings, VaultNote } from '../../domain/models';
 import type { RememberImportedKeyPassphraseResult } from '../../application/defaultKeyPassphrases';
 import {
@@ -51,6 +58,7 @@ import {
   importVaultHostsFromText,
   mergeVaultImportIssues,
   resolveVaultImportKeyPassphraseConflicts,
+  toVaultImportExistingHostRef,
   VAULT_IMPORT_FORMATS,
   type VaultImportFormat,
 } from '../../domain/vaultImport';
@@ -79,6 +87,7 @@ const SENSITIVE_HOST_KEYS = new Set([
   'telnetPassword',
   'privateKey',
   'passphrase',
+  'totp',
 ]);
 
 /**
@@ -152,6 +161,73 @@ function summarizeHostForList(host: Host) {
     connectScriptIds: host.connectScriptIds,
     loginScriptId: host.loginScriptId,
   };
+}
+
+type HostListSummary = ReturnType<typeof summarizeHostForList>;
+
+/**
+ * Empty filter matches everything. Matches the group itself or any subgroup, on a path boundary.
+ * `group` is already normalized; the stored path is normalized the same way because hosts can
+ * carry noncanonical paths (e.g. "prod / web" saved verbatim from Host Details).
+ */
+function hostMatchesGroupFilter(host: HostListSummary, group: string): boolean {
+  if (!group) return true;
+  const hostGroup = typeof host.group === 'string' ? normalizeGroupTargetPath(host.group) : '';
+  return hostGroup === group || hostGroup.startsWith(`${group}/`);
+}
+
+/** Every known group path: saved groups plus every host's group and its parent paths. */
+function collectKnownGroupPaths(customGroups: readonly string[], hosts: readonly HostListSummary[]): Set<string> {
+  const known = new Set<string>();
+  const addWithParents = (raw: unknown) => {
+    if (typeof raw !== 'string') return;
+    const path = normalizeGroupTargetPath(raw);
+    if (!path) return;
+    const parts = path.split('/');
+    for (let i = 1; i <= parts.length; i++) known.add(parts.slice(0, i).join('/'));
+  };
+  customGroups.forEach(addWithParents);
+  hosts.forEach((host) => addWithParents(host.group));
+  return known;
+}
+
+const MAX_LISTED_GROUPS = 20;
+
+/**
+ * Explain an empty result caused by the group filter, so an agent can tell a
+ * mistyped group from an empty one. Returns undefined when the group has hosts
+ * (an empty result then comes from the query, which is self-explanatory).
+ */
+function describeEmptyGroupResult(
+  group: string,
+  allHosts: readonly HostListSummary[],
+  customGroups: readonly string[],
+): string | undefined {
+  if (allHosts.some((host) => hostMatchesGroupFilter(host, group))) return undefined;
+  const known = collectKnownGroupPaths(customGroups, allHosts);
+  if (known.has(group)) return `Group "${group}" exists but has no hosts.`;
+  const lowered = group.toLocaleLowerCase();
+  const caseMatch = [...known].sort().find((path) => path.toLocaleLowerCase() === lowered);
+  if (caseMatch) {
+    return `No group "${group}". Did you mean "${caseMatch}"? Group names are case-sensitive.`;
+  }
+  // List the names here: vault_groups_list returns only saved groups, not paths used only by hosts.
+  if (known.size === 0) return `No group "${group}". The vault has no groups.`;
+  const names = [...known].sort();
+  const shown = names.slice(0, MAX_LISTED_GROUPS);
+  const count = shown.length < names.length ? ` (${shown.length} of ${names.length})` : '';
+  return `No group "${group}". Known groups${count}: ${shown.map((name) => `"${name}"`).join(', ')}.`;
+}
+
+/** Every term must appear (case-insensitive) in label, hostname, username, or tags. Group is deliberately excluded. */
+function hostMatchesQueryTerms(host: HostListSummary, terms: string[]): boolean {
+  if (terms.length === 0) return true;
+  const tags = Array.isArray(host.tags) ? host.tags : [];
+  const haystack = [host.label, host.hostname, host.username, ...tags]
+    .filter((value): value is string => typeof value === 'string')
+    .join('\n')
+    .toLowerCase();
+  return terms.every((term) => haystack.includes(term));
 }
 
 function parseOptionalBoolean(value: unknown): boolean | undefined {
@@ -231,6 +307,7 @@ const SAFE_GROUP_CONFIG_KEYS = [
   'deviceType',
   'agentForwarding',
   'proxyProfileId',
+  'directProxy',
   'hostChain',
   'startupCommandRunMode',
   'loginScriptId',
@@ -548,20 +625,32 @@ export interface VaultAgentApiDeps {
    * external MCP client rather than the in-app Catty AI chat — and gates the "silent
    * sessions" setting so the in-app chat's host_open still opens a visible tab.
    */
-  openHost?: (host: Host, isExternalMcpCall: boolean) => {
+  openHost?: (host: Host, isExternalMcpCall: boolean, options?: { workspaceId?: string; chatSessionId?: string }) => {
     ok: true;
     sessionId: string;
     host: Host;
+    workspaceId?: string;
   } | {
     ok: false;
     error: string;
   };
+  /**
+   * Find an existing terminal session for a vault host so `host.open` can
+   * reuse it instead of always opening a new tab. Reconnecting SSH tabs keep
+   * the same sessionId. Check the opening connection identity before reuse.
+   */
+  findExistingSessionForHost?: (hostId: string) => {
+    sessionId: string;
+    connected: boolean;
+  } | undefined | Promise<{ sessionId: string; connected: boolean } | undefined>;
   closeSession?: (sessionId: string) => {
     ok: true;
   } | {
     ok: false;
     error: string;
   };
+  reconnectSession?: (sessionId: string) => Record<string, unknown>;
+  inspectSessionRecovery?: (sessionId: string) => Record<string, unknown>;
   getScriptSessionMeta?: (sessionId: string) => {
     connected?: boolean;
     name?: string;
@@ -584,6 +673,7 @@ async function registerOpenedSessionInMcpScope(
   sessionId: string,
   host: Host,
   chatSessionId?: string,
+  connected = false,
 ): Promise<void> {
   let bridge: ReturnType<typeof netcattyBridge.get> | undefined;
   try {
@@ -599,6 +689,9 @@ async function registerOpenedSessionInMcpScope(
     : host.moshEnabled
       ? 'mosh'
       : (host.protocol || 'ssh');
+  // Graphical remote desktop sessions (VNC/RDP) cannot run terminal commands or
+  // expose text screen snapshots; exclude them from MCP terminal scopes.
+  if (protocol === 'vnc' || protocol === 'rdp') return;
   const savedHostId = isSavedVaultHost(host) && protocol !== 'serial' && protocol !== 'local'
     ? host.id
     : undefined;
@@ -612,7 +705,7 @@ async function registerOpenedSessionInMcpScope(
     username: host.username || '',
     protocol,
     deviceType: host.deviceType || '',
-    connected: false,
+    connected,
     hostChain: [],
     activePortForwards: [],
   };
@@ -644,6 +737,20 @@ export async function handleVaultAgentOp(
 ): Promise<Record<string, unknown>> {
   switch (op) {
     case 'terminal.readContext': return handleTerminalContextRead(params);
+    case 'session.inspectRecovery': {
+      const sessionId = String(params.sessionId || '').trim();
+      if (!sessionId || !deps.inspectSessionRecovery) return { ok: false, error: 'Session recovery inspection is unavailable.' };
+      return deps.inspectSessionRecovery(sessionId);
+    }
+    case 'session.reconnect': {
+      const sessionId = String(params.sessionId || '').trim();
+      if (!sessionId) return { ok: false, started: false, error: 'sessionId is required.' };
+      if (typeof params.expiresAt === 'number' && Date.now() >= params.expiresAt) {
+        return { ok: false, started: false, code: 'RECONNECT_EXPIRED', error: 'Reconnect request expired before renderer dispatch. Inspect the session before continuing.' };
+      }
+      if (!deps.reconnectSession) return { ok: false, started: false, error: 'Session reconnect is not available in this window.' };
+      return deps.reconnectSession(sessionId);
+    }
     case 'session.close': {
       const sessionId = String(params.sessionId || '').trim();
       if (!sessionId) return { ok: false, error: 'sessionId is required.' };
@@ -661,19 +768,33 @@ export async function handleVaultAgentOp(
       return { ok: true, host: sanitizeHostForAgent(deps.resolveEffectiveHost(host)) };
     }
     case 'host.list': {
-      return {
-        ok: true,
-        hosts: deps.getHosts().map((host) => summarizeHostForList(deps.resolveEffectiveHost(host))),
-      };
+      // Filters are optional: anything missing or not a string means "no filter".
+      const rawQuery = params?.query;
+      const rawGroup = params?.group;
+      const queryTerms = typeof rawQuery === 'string'
+        ? rawQuery.toLowerCase().split(/\s+/).filter(Boolean)
+        : [];
+      // Same normalization as saved group paths: "/prod", "prod / web", "prod\web" all work.
+      const group = typeof rawGroup === 'string' ? normalizeGroupTargetPath(rawGroup) : '';
+      const allHosts = deps
+        .getHosts()
+        .map((host) => summarizeHostForList(deps.resolveEffectiveHost(host)));
+      const hosts = allHosts
+        .filter((host) => hostMatchesGroupFilter(host, group) && hostMatchesQueryTerms(host, queryTerms));
+      if (group && hosts.length === 0) {
+        const note = describeEmptyGroupResult(group, allHosts, deps.getCustomGroups());
+        if (note) return { ok: true, hosts, note };
+      }
+      return { ok: true, hosts };
     }
     case 'host.open': {
+      if (params.workspaceId !== undefined && (typeof params.workspaceId !== 'string' || !params.workspaceId.trim())) {
+        return { ok: false, error: 'workspaceId must be a workspace ID or current.' };
+      }
       const hostId = String(params.hostId || '').trim();
       if (!hostId) return { ok: false, error: 'hostId is required.' };
       const host = deps.getHosts().find((entry) => entry.id === hostId);
       if (!host) return { ok: false, error: `Host "${hostId}" was not found.` };
-      if (typeof deps.openHost !== 'function') {
-        return { ok: false, error: 'Host open is not available in this window.' };
-      }
 
       const chatSessionId = typeof params.chatSessionId === 'string'
         ? params.chatSessionId
@@ -683,12 +804,6 @@ export async function handleVaultAgentOp(
       // not a reliable signal — compare against the constant instead.
       const isExternalMcpCall = chatSessionId === EXTERNAL_MCP_CHAT_SESSION_ID;
       const effectiveHost = deps.resolveEffectiveHost(host);
-      const opened = deps.openHost(effectiveHost, isExternalMcpCall);
-      if (!opened.ok) {
-        return { ok: false, error: opened.error };
-      }
-
-      await registerOpenedSessionInMcpScope(opened.sessionId, effectiveHost, chatSessionId);
 
       const protocol = effectiveHost.etEnabled
         ? 'et'
@@ -696,9 +811,65 @@ export async function handleVaultAgentOp(
           ? 'mosh'
           : (effectiveHost.protocol || 'ssh');
 
+      if (protocol === 'vnc' || protocol === 'rdp') {
+        return {
+          ok: false,
+          error: `Remote desktop (${protocol.toUpperCase()}) hosts are graphical sessions and cannot be opened for AI terminal execution.`,
+        };
+      }
+
+      // Reuse-first: a terminal tab keeps its sessionId across SSH
+      // auto-reconnect, so blindly opening a new tab stacks duplicate tabs
+      // (and steals focus) after every network blip. Reuse the live or
+      // reconnecting session for this host unless the caller forces a new tab.
+      const wantsNewTab = parseOptionalBoolean(params.newTab) ?? false;
+      const existing = !wantsNewTab
+        ? await deps.findExistingSessionForHost?.(effectiveHost.id)
+        : undefined;
+      if (existing) {
+        await registerOpenedSessionInMcpScope(
+          existing.sessionId,
+          effectiveHost,
+          chatSessionId,
+          existing.connected,
+        );
+        return {
+          ok: true,
+          sessionId: existing.sessionId,
+          hostId: effectiveHost.id,
+          ...(isSavedVaultHost(effectiveHost) && protocol !== 'serial' && protocol !== 'local'
+            ? { savedHostId: effectiveHost.id }
+            : {}),
+          reused: true,
+          connected: existing.connected,
+          status: existing.connected ? 'connected' : 'reconnecting',
+          protocol,
+          host: summarizeHostForList(effectiveHost),
+          message:
+            'Reused the existing session for this host (same sessionId). If it is not connected yet, the tab is connecting or reconnecting — wait briefly and use get_environment or terminal_execute against this sessionId. Complete any authentication prompt in the Netcatty UI if needed. Do not call session_close on it unless the user asks; pass newTab true to force a separate tab instead.',
+        };
+      }
+
+      if (typeof deps.openHost !== 'function') {
+        return { ok: false, error: 'Host open is not available in this window.' };
+      }
+
+      const opened = deps.openHost(effectiveHost, isExternalMcpCall, {
+        workspaceId: typeof params.workspaceId === 'string' ? params.workspaceId : undefined,
+        // The openHost implementation resolves placement from the invoking
+        // chat's bound workspace (see resolveAgentHostOpenWorkspace).
+        ...(chatSessionId ? { chatSessionId } : {}),
+      });
+      if (opened.ok === false) {
+        return { ok: false, error: opened.error };
+      }
+
+      await registerOpenedSessionInMcpScope(opened.sessionId, effectiveHost, chatSessionId);
+
       return {
         ok: true,
         sessionId: opened.sessionId,
+        ...(opened.workspaceId ? { workspaceId: opened.workspaceId } : {}),
         hostId: effectiveHost.id,
         ...(isSavedVaultHost(effectiveHost) && protocol !== 'serial' && protocol !== 'local'
           ? { savedHostId: effectiveHost.id }
@@ -901,7 +1072,10 @@ export async function handleVaultAgentOp(
         ? params.fileName.trim()
         : undefined;
 
-      const importResult = importVaultHostsFromText(resolvedFormat, text, { fileName });
+      const importResult = importVaultHostsFromText(resolvedFormat, text, {
+        fileName,
+        existingHosts: deps.getHosts().map(toVaultImportExistingHostRef),
+      });
       const previewHosts = importResult.hosts.map((host) => sanitizeHostForAgent(host));
       const merged = applyVaultHostImport(
         deps.getHosts(),
@@ -1520,6 +1694,13 @@ export function shouldBypassVaultAgentSerialization(
   op: string,
   params: Record<string, unknown>,
 ): boolean {
+  // Reconnect changes terminal runtime, not vault records. Never leave a
+  // recovery request queued behind an unrelated long-running vault operation.
+  if (
+    op === 'session.reconnect'
+    || op === 'session.inspectRecovery'
+    || op === 'remoteDesktop.readScreen'
+  ) return true;
   if (op !== 'scripts.run' && op !== 'snippets.run') return false;
   return parseOptionalBoolean(params.wait) ?? false;
 }
@@ -1547,12 +1728,93 @@ export function registerVaultAgentHandler(handler: VaultAgentHandler | null): vo
 async function handleTerminalContextRead(params: Record<string, unknown>): Promise<Record<string, unknown>> {
   const sessionId = typeof params.sessionId === 'string' ? params.sessionId : '';
   if (!sessionId) return { ok: false, error: 'sessionId is required.' };
+  const protocol = typeof params.protocol === 'string' ? params.protocol.toLowerCase() : '';
+  if (protocol === 'vnc' || protocol === 'rdp') {
+    return {
+      ok: false,
+      error: `Remote desktop (${protocol.toUpperCase()}) sessions are graphical and do not support terminal_read_context. Use remote_desktop_read_screen instead.`,
+    };
+  }
   return { ...await readScreenContext({
     sessionId,
     range: normalizeTerminalContextRange(params.range),
     startLine: typeof params.startLine === 'number' ? params.startLine : undefined,
     maxLines: typeof params.maxLines === 'number' ? params.maxLines : undefined,
+    ...(params.includeReadinessContext === true ? { includeReadinessContext: true } : {}),
   }) };
+}
+
+export async function handleRemoteDesktopScreenRead(
+  params: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const sessionId = typeof params.sessionId === 'string' ? params.sessionId.trim() : '';
+  if (!sessionId) return { ok: false, error: 'sessionId is required.' };
+  const cropParsed = parseFlatRemoteDesktopCropParams(params);
+  if (cropParsed.error) {
+    return { ok: false, code: 'INVALID_CROP', error: cropParsed.error };
+  }
+  const quality = normalizeRemoteDesktopQuality(params.quality);
+  const captured = await captureRemoteDesktopFrame(sessionId, {
+    quality,
+    crop: cropParsed.crop,
+    source: 'ai-tool',
+  });
+  if (captured.ok === false) {
+    return { ok: false, code: captured.code, error: captured.error };
+  }
+  const frame = getCapturedRemoteDesktopFrame(captured.captureId);
+  if (!frame || !frame.base64Data) {
+    return { ok: false, code: 'CAPTURE_FAILED', error: 'Captured remote desktop frame is unavailable.' };
+  }
+  return {
+    ok: true,
+    captureId: captured.captureId,
+    sessionId: captured.sessionId,
+    protocol: captured.protocol,
+    hostLabel: captured.hostLabel,
+    hostname: captured.hostname,
+    width: captured.width,
+    height: captured.height,
+    naturalWidth: captured.naturalWidth,
+    naturalHeight: captured.naturalHeight,
+    ...(captured.crop ? { crop: captured.crop } : {}),
+    mediaType: captured.mediaType,
+    byteLength: captured.byteLength,
+    capturedAt: captured.capturedAt,
+    base64Data: frame.base64Data,
+  };
+}
+
+export async function dispatchVaultAgentBridgeRequest(
+  payload: { requestId: string; op: string; params?: Record<string, unknown> },
+): Promise<void> {
+  const bridge = netcattyBridge.get();
+  if (!bridge?.respondVaultAgent) return;
+  const { requestId, op, params } = payload;
+  const safeParams = params || {};
+  const runHandler = async () => {
+    try {
+      const result = op === 'terminal.readContext'
+        ? await handleTerminalContextRead(safeParams)
+        : op === 'remoteDesktop.readScreen'
+          ? await handleRemoteDesktopScreenRead(safeParams)
+          : activeHandler ? await activeHandler(op, safeParams)
+          : { ok: false, error: 'Vault agent bridge is not ready.' };
+      await bridge.respondVaultAgent?.(requestId, result);
+    } catch (err) {
+      await bridge.respondVaultAgent?.(requestId, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  if (shouldBypassVaultAgentSerialization(op, safeParams)) {
+    await runHandler();
+    return;
+  }
+
+  await runSerializedVaultAgentRequest(runHandler);
 }
 
 export function setupVaultAgentBridge(): () => void {
@@ -1561,31 +1823,5 @@ export function setupVaultAgentBridge(): () => void {
     return () => {};
   }
 
-  const unsubscribe = bridge.onVaultAgentRequest(async (payload) => {
-    const { requestId, op, params } = payload;
-    const safeParams = params || {};
-    const runHandler = async () => {
-      try {
-        const result = op === 'terminal.readContext'
-          ? await handleTerminalContextRead(safeParams)
-          : activeHandler ? await activeHandler(op, safeParams)
-          : { ok: false, error: 'Vault agent bridge is not ready.' };
-        await bridge.respondVaultAgent?.(requestId, result);
-      } catch (err) {
-        await bridge.respondVaultAgent?.(requestId, {
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    };
-
-    if (shouldBypassVaultAgentSerialization(op, safeParams)) {
-      await runHandler();
-      return;
-    }
-
-    await runSerializedVaultAgentRequest(runHandler);
-  });
-
-  return unsubscribe;
+  return bridge.onVaultAgentRequest((payload) => dispatchVaultAgentBridgeRequest(payload));
 }

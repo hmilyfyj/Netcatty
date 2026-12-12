@@ -445,6 +445,8 @@ export const createTerminalOutputHistoryPreview = (options?: {
   // preview's first row for it must carry xterm's isWrapped flag and join the
   // previous line's last row during selection.
   let lineWrapFlags: boolean[] = [];
+  // Head index for amortized O(1) eviction without O(N) Array.shift() on each line.
+  let lineHead = 0;
   let currentStartsWrapped = false;
   let current = "";
   let cursor = 0;
@@ -475,6 +477,10 @@ export const createTerminalOutputHistoryPreview = (options?: {
   // mark / trailing surrogate in the next) while xterm's grapheme provider
   // joins them across writes, so the next span must be able to rejoin it.
   let openGrapheme: string | null = null;
+  // When set, `openGrapheme` still holds the whole non-ASCII piece the last
+  // append wrote; its last grapheme is only segmented out when a following
+  // span actually tries to rejoin it (rare), not on every append.
+  let openGraphemeUnresolved = false;
   let openGraphemeCell = 0;
   let cacheDirty = true;
   let cacheCols = -1;
@@ -491,11 +497,22 @@ export const createTerminalOutputHistoryPreview = (options?: {
     cursorCell = 0;
     currentStartsWrapped = false;
     // Never trim away the last retained line.
-    while (lines.length > maxLines || (totalChars > maxChars && lines.length > 1)) {
-      const dropped = lines.shift();
+    while (
+      lines.length - lineHead > maxLines
+      || (totalChars > maxChars && lines.length - lineHead > 1)
+    ) {
+      const dropped = lines[lineHead];
       if (dropped === undefined) break;
-      lineWrapFlags.shift();
+      // Clear vacated slots so evicted strings can be reclaimed before compaction.
+      lines[lineHead] = "";
+      lineWrapFlags[lineHead] = false;
+      lineHead += 1;
       totalChars -= dropped.length;
+    }
+    if (lineHead >= 256 && lineHead * 2 >= lines.length) {
+      lines = lines.slice(lineHead);
+      lineWrapFlags = lineWrapFlags.slice(lineHead);
+      lineHead = 0;
     }
   };
 
@@ -551,6 +568,10 @@ export const createTerminalOutputHistoryPreview = (options?: {
       && cursor === current.length
       && cursorCell === openGraphemeCell
     ) {
+      if (openGraphemeUnresolved) {
+        openGrapheme = lastGraphemeUnits(openGrapheme);
+        openGraphemeUnresolved = false;
+      }
       const probeEnd = Math.min(span.length, WRAP_PROBE_UTF16_UNITS);
       const head = openGrapheme + span.slice(0, probeEnd);
       let first = firstGraphemeUnits(head);
@@ -703,7 +724,9 @@ export const createTerminalOutputHistoryPreview = (options?: {
       // clusters and corrupt the transcript, while a boundary-aligned cut
       // keeps every piece's segmentation identical to the span's.
       let pieceEnd = offset + (maxChars - current.length);
-      if (pieceEnd - offset > pieceCap) {
+      // A remainder no longer than the cap needs no boundary search: the
+      // segment walk below would consume all of it and cut at its end.
+      if (pieceEnd - offset > pieceCap && span.length - offset > pieceCap) {
         const window = span.slice(offset, offset + pieceCap + WRAP_PROBE_UTF16_UNITS);
         let cutLength = 0;
         let end = window.length;
@@ -794,7 +817,8 @@ export const createTerminalOutputHistoryPreview = (options?: {
         // continuing it (a split cluster) can be rejoined (see writeSpan).
         // An empty open grapheme would corrupt the join, so track null then.
         openGrapheme = !fitting ? null
-          : isAsciiOnly(fitting) ? fitting.slice(-1) : lastGraphemeUnits(fitting);
+          : pieceAscii ? fitting.slice(-1) : fitting;
+        openGraphemeUnresolved = !!fitting && !pieceAscii;
         openGraphemeCell = cursorCell;
       }
       cursor = appending ? current.length
@@ -1167,13 +1191,25 @@ export const createTerminalOutputHistoryPreview = (options?: {
     }
   };
 
-  const getLines = (): readonly string[] => (current ? [...lines, current] : lines);
+  const getRetainedLines = (): readonly string[] => (
+    lineHead === 0 ? lines : lines.slice(lineHead)
+  );
+
+  const getRetainedWrapFlags = (): readonly boolean[] => (
+    lineHead === 0 ? lineWrapFlags : lineWrapFlags.slice(lineHead)
+  );
+
+  const getLines = (): readonly string[] => {
+    const retained = getRetainedLines();
+    return current ? [...retained, current] : retained;
+  };
 
   const refreshPreviewCache = (cols: number) => {
     if (!cacheDirty && cacheCols === cols) return;
+    const retainedFlags = getRetainedWrapFlags();
     cacheRows = buildPreviewRows(
       getLines(),
-      current ? [...lineWrapFlags, currentStartsWrapped] : lineWrapFlags,
+      current ? [...retainedFlags, currentStartsWrapped] : retainedFlags,
       cols,
       widthTerm,
     );
@@ -1193,6 +1229,7 @@ export const createTerminalOutputHistoryPreview = (options?: {
     clear(): void {
       lines = [];
       lineWrapFlags = [];
+      lineHead = 0;
       currentStartsWrapped = false;
       current = "";
       openGrapheme = null;

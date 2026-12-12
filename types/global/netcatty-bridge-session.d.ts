@@ -39,6 +39,8 @@ declare global {
   interface NetcattyBridge {
     getWindowsPtyInfo?(): NetcattyWindowsPtyInfo | null;
     startSSHSession(options: NetcattySSHOptions): Promise<string>;
+    testConnection?(options: NetcattySSHOptions): Promise<string>;
+    cancelTestConnection?(sessionId: string): Promise<{ success: boolean; error?: string }>;
     startTelnetSession?(options: {
       sessionId?: string;
       hostname: string;
@@ -188,10 +190,18 @@ declare global {
     discoverShells?(): Promise<DiscoveredShell[]>;
     validatePath?(path: string, type?: 'file' | 'directory' | 'any'): Promise<{ exists: boolean; isFile: boolean; isDirectory: boolean; isExecutable: boolean }>;
     generateKeyPair?(options: {
-      type: 'RSA' | 'ECDSA' | 'ED25519';
+      type: 'RSA' | 'ECDSA' | 'ED25519' | 'ED25519-SK' | 'ECDSA-SK';
       bits?: number;
       comment?: string;
-    }): Promise<{ success: boolean; privateKey?: string; publicKey?: string; error?: string }>;
+      resident?: boolean;
+      verifyRequired?: boolean;
+    }): Promise<{
+      success: boolean;
+      privateKey?: string;
+      publicKey?: string;
+      keyType?: 'RSA' | 'ECDSA' | 'ED25519' | 'ED25519-SK' | 'ECDSA-SK';
+      error?: string;
+    }>;
     checkSshAgent?(options?: {
       identityAgent?: string;
       agentForwarding?: boolean;
@@ -208,6 +218,7 @@ declare global {
       authMethod?: import("../../domain/models").HostAuthMethod;
       requiresMfa?: boolean;
       password?: string;
+      totp?: NetcattyTotpConfig;
       privateKey?: string;
       certificate?: string;
       publicKey?: string;
@@ -232,7 +243,7 @@ declare global {
       skipEcdsaHostKey?: boolean;
       algorithmOverrides?: import("../../domain/models").HostAlgorithmOverrides;
     }): Promise<{ stdout: string; stderr: string; code: number | null }>;
-    /** Get current working directory from an active SSH session */
+    /** Get cwd from the exact SSH transport or local interactive shell. */
     getSessionPwd?(
       sessionId: string,
       options?: {
@@ -240,7 +251,24 @@ declare global {
         allowLoginShellFallback?: boolean;
         timeoutMs?: number;
       },
-    ): Promise<{ success: boolean; cwd?: string; error?: string }>;
+    ): Promise<{ success: boolean; cwd?: string; error?: string; directoryState?: {
+      revision: number;
+      shellKind: 'powershell' | 'cmd' | 'git-bash' | 'wsl' | 'cygwin';
+      pathFlavor: 'win32' | 'posix';
+      provider: string;
+      cwd: string | null;
+      home: string | null;
+    } }>;
+    readLocalSessionDirectory?(sessionId: string, operation: 'list' | 'realpath', path: string): Promise<{
+      success: boolean;
+      error?: 'unavailable' | 'readFailed' | 'accessDenied';
+      files?: Pick<import('../../domain/models').RemoteFile, 'name' | 'type' | 'linkTarget' | 'hidden'>[];
+      home?: string | null;
+      path?: string;
+    }>;
+    readLocalSessionGitHead?(sessionId: string, cwd: string): Promise<import('../../domain/terminalGitHead').TerminalGitHeadResult>;
+    listLocalSessionGitBranches?(sessionId: string, cwd: string, worktreeRoot: string): Promise<import('../../domain/terminalGitHead').TerminalGitBranchesResult>;
+    readLocalSessionGitChanges?(sessionId: string, cwd: string, worktreeRoot: string, refresh?: boolean): Promise<import('../../domain/terminalGitChanges').TerminalGitChangesResult>;
     /**
      * Get metadata about an already-connected SSH session — currently the
      * SSH server identification string (the `software` part of the
@@ -250,6 +278,7 @@ declare global {
     getSessionRemoteInfo?(sessionId: string): Promise<{
       success: boolean;
       remoteSshVersion?: string;
+      singleChannelSsh?: boolean;
       error?: string;
     }>;
     /**
@@ -291,6 +320,13 @@ declare global {
         gpuName?: string | null;      // First GPU name
         gpuMemUsed?: number | null;   // Summed VRAM used in MB
         gpuMemTotal?: number | null;  // Summed VRAM total in MB
+        gpus?: Array<{                // Per-GPU utilization and VRAM (MiB)
+          index: number;
+          name: string;
+          utilization: number | null;
+          memoryUsed: number | null;
+          memoryTotal: number | null;
+        }>;
         memTotal: number | null;      // Total memory in MB
         memUsed: number | null;       // Used memory in MB (excluding buffers/cache)
         memFree: number | null;       // Free memory in MB
@@ -303,10 +339,14 @@ declare global {
           memPercent: number;
           command: string;
         }>;
+        diskReadSpeed?: number | null;  // Linux hardware-backed block devices, bytes/sec; null while unavailable/warming up
+        diskWriteSpeed?: number | null; // Aggregate without partitions or stacked virtual devices
         diskPercent: number | null;   // Disk usage percentage for root partition
         diskUsed: number | null;      // Disk used in GB
         diskTotal: number | null;     // Total disk in GB
         disks: Array<{                // All mounted disks
+          diskReadSpeed?: number | null; // Mounted block-device I/O, bytes/sec
+          diskWriteSpeed?: number | null;
           capacityKey?: string;       // Filesystem or shared-pool identity
           mountPoint: string;
           used: number;               // Used in GB
@@ -316,7 +356,8 @@ declare global {
         }>;
         netRxSpeed: number;           // Total network receive speed (bytes/sec)
         netTxSpeed: number;           // Total network transmit speed (bytes/sec)
-        latencyMs: number | null;     // TCP connection establishment latency to the SSH endpoint
+        latencyMs: number | null;     // SSH transport ping on the existing session, not a second TCP dial
+        responseLatencyMs?: number | null; // Existing stats exec response, including remote channel setup
         netInterfaces: Array<{        // Per-interface network stats
           name: string;               // Interface name (e.g., eth0, ens33)
           rxBytes: number;            // Total received bytes
@@ -336,6 +377,8 @@ declare global {
       sessionId: string,
       data: string,
       options?: {
+        /** Byte-valued xterm onBinary string; bypasses text charset encoding. */
+        binary?: boolean;
         automated?: boolean;
         pasteRequestId?: string;
         /** Host-classified secret/no-echo input; always bypasses plugin observers and interceptors. */
@@ -407,11 +450,14 @@ declare global {
     requestTerminalSessionSnapshot?(sessionId: string, authorization: string): Promise<{
       success: boolean;
       snapshot?: string;
+      /** Captured input policy for the existing backend connection. */
+      perCharacterInput?: boolean;
       kittyKeyboardModeState?: NetcattyKittyKeyboardModeState;
       kittyKeyboardProtocolEnabled?: boolean;
       passwordPromptActive?: boolean;
       cwd?: string | null;
       title?: string | null;
+      pendingReplay?: string;
       error?: string;
     }>;
     /** Home renderer: listen for snapshot requests. */
@@ -427,6 +473,7 @@ declare global {
       passwordPromptActive?: boolean,
       cwd?: string | null,
       title?: string | null,
+      perCharacterInput?: boolean,
     ): void;
     /** Observe popup: push current state back to the home renderer before restore. */
     applyTerminalSessionSnapshot?(
@@ -437,11 +484,13 @@ declare global {
         contextViewportSnapshot: string;
         contextScrollbackSnapshot: string;
         alternateScreen: boolean;
+        perCharacterInput?: boolean;
         kittyKeyboardModeState?: NetcattyKittyKeyboardModeState;
         kittyKeyboardProtocolEnabled?: boolean;
         passwordPromptActive?: boolean;
         cwd?: string | null;
         title?: string | null;
+        connectionLogDelta?: string;
       },
       authorization: string,
     ): Promise<{
@@ -449,7 +498,12 @@ declare global {
       error?: string;
     }>;
     markAttachPopupClosePrepared?(sessionId: string, authorization: string): Promise<{ success: boolean; error?: string }>;
+    reportTerminalAttachReady?(sessionId: string, authorization: string): Promise<{ success: boolean; error?: string }>;
+    reportTerminalAttachFailed?(sessionId: string, authorization: string, error?: string): Promise<{ success: boolean; error?: string }>;
+    getDetachedTerminalReplayData?(sessionId: string): Promise<{ success: boolean; data?: string }>;
     onTerminalPopupPrepareClose?(cb: (payload: { sessionId: string; authorization: string }) => void): () => void;
+    /** Fired in the home window after an attach popup for sessionId has closed. */
+    onTerminalPopupAttachClosed?(cb: (payload: { sessionId: string }) => void): () => void;
     /** Home renderer: apply a pushed snapshot from an observe popup. */
     onTerminalSessionApplySnapshot?(
       cb: (payload: {
@@ -459,11 +513,13 @@ declare global {
         contextViewportSnapshot: string;
         contextScrollbackSnapshot: string;
         alternateScreen: boolean;
+        perCharacterInput?: boolean;
         kittyKeyboardModeState?: NetcattyKittyKeyboardModeState;
         kittyKeyboardProtocolEnabled?: boolean;
         passwordPromptActive?: boolean;
         cwd?: string | null;
         title?: string | null;
+        connectionLogDelta?: string;
         requestId: string;
       }) => boolean | Promise<boolean>,
     ): () => void;
@@ -529,7 +585,7 @@ declare global {
     ): () => void;
     onSessionExit(
       sessionId: string,
-      cb: (evt: { exitCode?: number; signal?: number; error?: string; reason?: "exited" | "error" | "timeout" | "closed" }) => void
+      cb: (evt: { exitCode?: number; signal?: number; exitSignal?: string; error?: string; reason?: "exited" | "error" | "timeout" | "closed" | "signaled"; remoteClosedWithoutExitStatus?: boolean }) => void
     ): () => void;
     onTelnetAutoLoginComplete?(
       sessionId: string,
@@ -573,6 +629,7 @@ declare global {
         savedPassword?: string | null;
         /** When false, UI must not offer saving the response as the host password. */
         allowSavePassword?: boolean;
+        totpUri?: string;
         scope?: "terminal" | "external";
         bootEpoch?: number;
       }) => void
@@ -639,6 +696,31 @@ declare global {
     ): () => void;
     onPassphraseAuthFailed?(
       cb: (event: { keyPaths: string[]; keyIds?: string[] }) => void
+    ): () => void;
+
+    // FIDO2 PIN / touch presence prompts (OpenSSH sk-*)
+    onFidoPromptRequest?(
+      cb: (request: {
+        requestId: string;
+        kind: "pin" | "touch" | "confirm" | "recovery";
+        reason?: "device-unavailable" | "timeout" | "pin-failed" | "failed";
+        allowPasswordFallback?: boolean;
+        notificationOnly?: boolean;
+        message?: string;
+        title?: string;
+        keyName?: string;
+      }) => void
+    ): () => void;
+    respondFidoPrompt?(
+      requestId: string,
+      response: string,
+      cancelled?: boolean
+    ): Promise<{ success: boolean; error?: string }>;
+    onFidoPromptTimeout?(
+      cb: (event: { requestId: string }) => void
+    ): () => void;
+    onFidoPromptCancelled?(
+      cb: (event: { requestId: string; reason?: string }) => void
     ): () => void;
   }
 }

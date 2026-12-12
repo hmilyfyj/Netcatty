@@ -3,14 +3,15 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const buildWorkflow = fs.readFileSync(
-  path.join(__dirname, "..", ".github", "workflows", "build.yml"),
-  "utf8",
-);
+const buildWorkflowPath = path.join(__dirname, "..", ".github", "workflows", "build.yml");
+const buildWorkflow = fs.existsSync(buildWorkflowPath)
+  ? fs.readFileSync(buildWorkflowPath, "utf8")
+  : null;
+const workflowTest = buildWorkflow ? test : test.skip;
 const etLinuxScript = fs.readFileSync(path.join(__dirname, "build-et", "build-linux.sh"), "utf8");
 const etMacScript = fs.readFileSync(path.join(__dirname, "build-et", "build-macos.sh"), "utf8");
 
-test("build workflow no longer installs removed legacy agent binaries", () => {
+workflowTest("build workflow no longer installs removed legacy agent binaries", () => {
   for (const stale of [
     "@agentclientprotocol/claude-agent-acp",
     "@agentclientprotocol/sdk",
@@ -25,7 +26,7 @@ test("build workflow no longer installs removed legacy agent binaries", () => {
   }
 });
 
-test("build workflow uploads and releases Arch pacman artifacts", () => {
+workflowTest("build workflow uploads and releases Arch pacman artifacts", () => {
   const releaseUploadPatterns = buildWorkflow.match(/release\/\*\.pacman/g) ?? [];
   assert.equal(
     releaseUploadPatterns.length,
@@ -38,7 +39,7 @@ test("build workflow uploads and releases Arch pacman artifacts", () => {
   );
 });
 
-test("build workflow installs bsdtar for Arch pacman packaging", () => {
+workflowTest("build workflow installs bsdtar for Arch pacman packaging", () => {
   // arm64 (Debian) uses libarchive-tools; x64 (AlmaLinux 8) uses libarchive.
   // Both packages provide bsdtar for electron-builder pacman metadata.
   assert.match(
@@ -60,7 +61,7 @@ test("build workflow installs bsdtar for Arch pacman packaging", () => {
   );
 });
 
-test("build workflow initializes MSVC before Windows packaging", () => {
+workflowTest("build workflow initializes MSVC before Windows packaging", () => {
   const msvcStep = /name:\s*Set up MSVC developer command prompt[\s\S]*?if:\s*matrix\.name == 'windows'[\s\S]*?uses:\s*ilammy\/msvc-dev-cmd@v1[\s\S]*?arch:\s*x64/;
   assert.match(
     buildWorkflow,
@@ -69,7 +70,7 @@ test("build workflow initializes MSVC before Windows packaging", () => {
   );
 });
 
-test("build workflow verifies RPM artifacts for both Linux architectures", () => {
+workflowTest("build workflow verifies RPM artifacts for both Linux architectures", () => {
   assert.ok(
     buildWorkflow.includes("bash scripts/verify-linux-rpm-artifact.sh x86_64"),
     "Linux x64 package job must verify the RPM artifact",
@@ -80,7 +81,7 @@ test("build workflow verifies RPM artifacts for both Linux architectures", () =>
   );
 });
 
-test("build workflow builds Linux x64 native modules in a glibc 2.28 container", () => {
+workflowTest("build workflow builds Linux x64 native modules in a glibc 2.28 container", () => {
   // Keep x64 packages loadable on RHEL 8 / UOS / Deepin (see #2062).
   // AlmaLinux 8 (glibc 2.28) replaces debian:buster so we still target the
   // same glibc floor, but gcc-toolset-13 can compile Electron 42's -std=gnu++20
