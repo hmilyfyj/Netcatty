@@ -1,5 +1,15 @@
-import type { PluginConnectionConfig, SerialConfig, TerminalSession, Workspace, WorkspaceNode } from "./models";
+import type {
+  PluginConnectionConfig,
+  RdpConfig,
+  SerialConfig,
+  TerminalSession,
+  VncConfig,
+  Workspace,
+  WorkspaceNode,
+} from "./models";
+import { createEmptyWorkspaceRoot } from "./workspace";
 import { isPluginHostProtocol, sanitizePluginConnection } from "./pluginConnection";
+import { sanitizeRdpConfig, sanitizeVncConfig } from "./remoteDesktop";
 
 export const SESSION_RESTORE_VERSION = 1 as const;
 
@@ -22,6 +32,9 @@ export type RestoredTerminalSession = {
   shellType?: TerminalSession["shellType"];
   charset?: string;
   serialConfig?: SerialConfig;
+  vncConfig?: VncConfig;
+  rdpConfig?: RdpConfig;
+  remoteDesktopCompanion?: boolean;
   localShell?: string;
   localShellArgs?: string[];
   localShellName?: string;
@@ -97,7 +110,7 @@ const isOneOf = <T extends string | number>(
 ): value is T => allowed.includes(value as T);
 
 const sanitizeProtocol = (value: unknown): TerminalSession["protocol"] | undefined => {
-  if (isOneOf(value, ["ssh", "telnet", "mosh", "et", "local", "serial"] as const)) return value;
+  if (isOneOf(value, ["ssh", "telnet", "mosh", "et", "local", "serial", "vnc", "rdp"] as const)) return value;
   return typeof value === "string" && isPluginHostProtocol(value) ? value : undefined;
 };
 
@@ -137,6 +150,8 @@ const sanitizeSerialConfig = (value: unknown): SerialConfig | undefined => {
 
 const restoreSession = (session: TerminalSession): RestoredTerminalSession => {
   const serialConfig = sanitizeSerialConfig(session.serialConfig);
+  const vncConfig = sanitizeVncConfig(session.vncConfig);
+  const rdpConfig = sanitizeRdpConfig(session.rdpConfig);
   const protocol = sanitizeProtocol(session.protocol);
   const pluginConnection = sanitizePluginConnection(session.pluginConnection, protocol);
   const shellType = sanitizeShellType(session.shellType);
@@ -158,10 +173,13 @@ const restoreSession = (session: TerminalSession): RestoredTerminalSession => {
     ...(shellType ? { shellType } : {}),
     ...(session.charset ? { charset: session.charset } : {}),
     ...(serialConfig ? { serialConfig } : {}),
-    ...(session.localShell ? { localShell: session.localShell } : {}),
+    ...(vncConfig ? { vncConfig } : {}),
+    ...(rdpConfig ? { rdpConfig } : {}),
+    ...(session.remoteDesktopCompanion === true ? { remoteDesktopCompanion: true } : {}),
+    ...(session.localShell !== undefined ? { localShell: session.localShell } : {}),
     ...(session.localShellArgs ? { localShellArgs: [...session.localShellArgs] } : {}),
-    ...(session.localShellName ? { localShellName: session.localShellName } : {}),
-    ...(session.localShellIcon ? { localShellIcon: session.localShellIcon } : {}),
+    ...(session.localShellName !== undefined ? { localShellName: session.localShellName } : {}),
+    ...(session.localShellIcon !== undefined ? { localShellIcon: session.localShellIcon } : {}),
     ...(session.localStartDir ? { localStartDir: session.localStartDir } : {}),
     ...(session.fontSize !== undefined ? { fontSize: session.fontSize } : {}),
     ...(session.fontSizeOverride !== undefined ? { fontSizeOverride: session.fontSizeOverride } : {}),
@@ -183,6 +201,8 @@ const restoreSessionFromUnknown = (value: unknown): RestoredTerminalSession | nu
   if (!id || !hostId || !hostLabel || !hostname || username === undefined) return null;
 
   const serialConfig = sanitizeSerialConfig(value.serialConfig);
+  const vncConfig = sanitizeVncConfig(value.vncConfig);
+  const rdpConfig = sanitizeRdpConfig(value.rdpConfig);
   const protocol = sanitizeProtocol(value.protocol);
   const pluginConnection = sanitizePluginConnection(value.pluginConnection, protocol);
   const shellType = sanitizeShellType(value.shellType);
@@ -204,10 +224,13 @@ const restoreSessionFromUnknown = (value: unknown): RestoredTerminalSession | nu
     ...(shellType ? { shellType } : {}),
     ...(readString(value, "charset") ? { charset: readString(value, "charset") } : {}),
     ...(serialConfig ? { serialConfig } : {}),
-    ...(readString(value, "localShell") ? { localShell: readString(value, "localShell") } : {}),
+    ...(vncConfig ? { vncConfig } : {}),
+    ...(rdpConfig ? { rdpConfig } : {}),
+    ...(readBoolean(value, "remoteDesktopCompanion") === true ? { remoteDesktopCompanion: true } : {}),
+    ...(readStringAllowEmpty(value, "localShell") !== undefined ? { localShell: readStringAllowEmpty(value, "localShell") } : {}),
     ...(Array.isArray(value.localShellArgs) ? { localShellArgs: value.localShellArgs.filter((arg): arg is string => typeof arg === "string") } : {}),
-    ...(readString(value, "localShellName") ? { localShellName: readString(value, "localShellName") } : {}),
-    ...(readString(value, "localShellIcon") ? { localShellIcon: readString(value, "localShellIcon") } : {}),
+    ...(readStringAllowEmpty(value, "localShellName") !== undefined ? { localShellName: readStringAllowEmpty(value, "localShellName") } : {}),
+    ...(readStringAllowEmpty(value, "localShellIcon") !== undefined ? { localShellIcon: readStringAllowEmpty(value, "localShellIcon") } : {}),
     ...(readString(value, "localStartDir") ? { localStartDir: readString(value, "localStartDir") } : {}),
     ...(readNumber(value, "fontSize") !== undefined ? { fontSize: readNumber(value, "fontSize") } : {}),
     ...(readBoolean(value, "fontSizeOverride") !== undefined ? { fontSizeOverride: readBoolean(value, "fontSizeOverride") } : {}),
@@ -398,10 +421,18 @@ const restoreWorkspace = (workspace: Workspace, root: WorkspaceNode, sessionIds:
     title: workspace.title,
     root,
     ...(workspace.viewMode === "focus" || workspace.viewMode === "split" ? { viewMode: workspace.viewMode } : {}),
-    focusedSessionId: workspace.focusedSessionId && sessionIdSet.has(workspace.focusedSessionId)
-      ? workspace.focusedSessionId
-      : sessionIds[0],
+    ...(workspace.focusedSessionId && sessionIdSet.has(workspace.focusedSessionId)
+      ? { focusedSessionId: workspace.focusedSessionId }
+      : sessionIds.length > 0
+        ? { focusedSessionId: sessionIds[0] }
+        : {}),
     focusSessionOrder: uniqueStrings(workspace.focusSessionOrder ?? []).filter((id) => sessionIdSet.has(id)),
+    // Issue #4098 phase 2: the anchor chat id survives restart so the restored
+    // workspace re-links its AI chats by id. It cannot be validated here (AI
+    // sessions live in a separate store); consumers re-check liveness.
+    ...(typeof workspace.anchorChatId === "string" && workspace.anchorChatId.length > 0
+      ? { anchorChatId: workspace.anchorChatId }
+      : {}),
     ...(workspace.snippetId ? { snippetId: workspace.snippetId } : {}),
     // Preserve explicit-title state across restore; the boolean guard keeps a
     // deliberate `autoTitle: false` (a user-named workspace) from being dropped.
@@ -431,6 +462,18 @@ const isWorkspaceRecord = (value: unknown): value is Workspace & Record<string, 
   isRecord(value) && typeof value.id === "string" && Boolean(value.id) && "root" in value
 );
 
+/**
+ * A genuinely empty workspace root: issue #4098 phase 2 persists workspaces
+ * whose members all closed with this placeholder so the workspace id (and its
+ * anchored AI chats) survive restart.
+ */
+const isEmptyWorkspaceRoot = (value: unknown): boolean => (
+  isRecord(value)
+  && value.type === "split"
+  && Array.isArray(value.children)
+  && value.children.length === 0
+);
+
 export function sanitizeSessionRestorePayload(payload: unknown): SessionRestorePayload {
   const record = isRecord(payload) ? payload : {};
   const rawSessions = Array.isArray(record.sessions) ? record.sessions : [];
@@ -452,7 +495,17 @@ export function sanitizeSessionRestorePayload(payload: unknown): SessionRestoreP
         .map((session) => session.id),
     );
     const root = pruneNode(workspace.root, workspaceSessionIds);
-    if (!root) continue;
+    if (!root) {
+      // Issue #4098 phase 2: a workspace closed down to zero members persists
+      // an empty root and must restore with the same id so its dangling AI
+      // chats re-link. A root that pruned to null because its member sessions
+      // are gone/unrestorable is still dropped — that workspace was not
+      // empty at save time, its members just cannot come back.
+      if (!isEmptyWorkspaceRoot(workspace.root)) continue;
+      workspaces.push(restoreWorkspace(workspace, createEmptyWorkspaceRoot(), []));
+      workspaceRootSessionIds.set(workspace.id, new Set());
+      continue;
+    }
     const sessionIds = collectNodeSessionIds(root);
     workspaceRootSessionIds.set(workspace.id, new Set(sessionIds));
     workspaces.push(restoreWorkspace(workspace, root, sessionIds));
@@ -501,7 +554,10 @@ export function buildSessionRestorePayload(input: BuildSessionRestorePayloadInpu
     // would leak the supposedly ephemeral host metadata into restore storage.
     // Silent MCP sessions are likewise excluded — they exist for the duration
     // of an AI task, not as a user-intended workspace to bring back on launch.
-    sessions: input.sessions.filter((session) => !session.ephemeralHost && !session.hiddenFromTabs).map(restoreSession),
+    // Tabs moved to their own window are still user tabs and restore normally.
+    sessions: input.sessions
+      .filter((session) => !session.ephemeralHost && (!session.hiddenFromTabs || session.poppedOut))
+      .map(restoreSession),
     workspaces: input.workspaces,
   });
 }

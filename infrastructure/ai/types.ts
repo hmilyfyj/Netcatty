@@ -6,11 +6,14 @@ import type { ProviderContinuation } from './providerContinuation';
 export type { AgentActivity, AgentUsage } from '../../domain/agentActivity';
 
 export type AIProviderId =
+  | 'hualong'
+  | 'zhenapi'
   | 'openai'
   | 'anthropic'
   | 'google'
   | 'ollama'
   | 'openrouter'
+  | 'opencode-go'
   | 'qwen'
   | 'deepseek'
   | 'kimi'
@@ -42,7 +45,7 @@ export interface ProviderAdvancedParams {
   frequencyPenalty?: number;  // -2–2
   presencePenalty?: number;   // -2–2
   /** Provider-level default thinking depth; omitted = API default (not sent). */
-  reasoningEffort?: string;   // 'low' | 'medium' | 'high'
+  reasoningEffort?: string;   // 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 }
 
 export interface ProviderConfig {
@@ -73,8 +76,29 @@ export interface ProviderConfig {
   advancedParams?: ProviderAdvancedParams;
 }
 
+/**
+ * Native protocol for a fixed-protocol provider's model, or undefined when the
+ * provider lets the user choose. Unknown model ids fall back to Chat
+ * Completions, which every OpenCode Go text model also serves.
+ */
+export function resolveProviderModelProtocol(
+  providerId: AIProviderId,
+  modelId: string | undefined,
+): FixedModelProtocol | undefined {
+  const preset = PROVIDER_PRESETS[providerId];
+  if (!preset?.fixedProtocol) return undefined;
+  return (modelId && preset.modelProtocols?.[modelId]) || 'chat';
+}
+
 /** Pick the protocol family for a provider config, falling back from providerId when style is unset. */
-export function resolveProviderStyle(config: Pick<ProviderConfig, 'providerId' | 'style'>): ProviderStyle {
+export function resolveProviderStyle(
+  config: Pick<ProviderConfig, 'providerId' | 'style'> & { defaultModel?: string },
+  modelId?: string,
+): ProviderStyle {
+  const fixedProtocol = resolveProviderModelProtocol(config.providerId, modelId ?? config.defaultModel);
+  if (fixedProtocol === 'messages') return 'anthropic';
+  if (fixedProtocol === 'google') return 'google';
+  if (fixedProtocol) return 'openai';
   if (config.style) return config.style;
   switch (config.providerId) {
     case 'anthropic':
@@ -86,8 +110,32 @@ export function resolveProviderStyle(config: Pick<ProviderConfig, 'providerId' |
   }
 }
 
-/** Pick the OpenAI request format. Missing or unknown values stay on Chat Completions. */
-export function resolveOpenAIApi(config: Pick<ProviderConfig, 'openaiApi'>): OpenAIApiFormat {
+/**
+ * Model discovery always runs on the OpenAI-compatible prefix for
+ * fixed-protocol providers, even when the selected model's native API is
+ * Messages or Google.
+ */
+export function resolveProviderDiscoveryStyle(
+  provider: Pick<ProviderConfig, 'providerId' | 'style'> & { defaultModel?: string },
+): ProviderStyle {
+  return PROVIDER_PRESETS[provider.providerId]?.fixedProtocol
+    ? 'openai'
+    : resolveProviderStyle(provider);
+}
+
+/**
+ * Pick the OpenAI request format. Missing or unknown values stay on Chat
+ * Completions. Fixed-protocol providers route each model to its native
+ * format, ignoring any stale saved override.
+ */
+export function resolveOpenAIApi(
+  config: Pick<ProviderConfig, 'openaiApi'> & { providerId?: AIProviderId; defaultModel?: string },
+  modelId?: string,
+): OpenAIApiFormat {
+  if (config.providerId) {
+    const fixedProtocol = resolveProviderModelProtocol(config.providerId, modelId ?? config.defaultModel);
+    if (fixedProtocol) return fixedProtocol === 'responses' ? 'responses' : 'chat';
+  }
   return config.openaiApi === 'responses' ? 'responses' : 'chat';
 }
 
@@ -103,6 +151,8 @@ export interface ModelInfo {
 // Chat types
 export interface ChatMessageAttachment {
   base64Data: string;
+  /** Synced attachment metadata whose content is only available on the source device. */
+  contentUnavailable?: boolean;
   mediaType: string;
   filename?: string;
   filePath?: string;    // original filesystem path, when available
@@ -162,11 +212,15 @@ export interface ChatMessage {
   providerContinuation?: ProviderContinuation;
   toolCalls?: ToolCall[];
   toolResults?: ToolResult[];
+  /** User-skill pills selected for this turn (user messages); restored on undo. */
+  selectedUserSkillSlugs?: string[];
   agentActivities?: AgentActivity[];
   usage?: AgentUsage;
   timestamp: number;
   model?: string;
   providerId?: AIProviderId;
+  /** Catty stopped at its tool-loop cap; rendered as a non-error notice. */
+  iterationLimit?: number;
   errorInfo?: {
     type: 'network' | 'auth' | 'timeout' | 'provider' | 'agent' | 'unknown';
     message: string;
@@ -198,35 +252,25 @@ export interface ToolResult {
   isError?: boolean;
 }
 
-export interface ChatParams {
-  model: string;
-  messages: ChatMessage[];
-  tools?: ToolDefinition[];
-  temperature?: number;
-  maxTokens?: number;
-  systemPrompt?: string;
-}
-
-export interface ToolDefinition {
-  name: string;
-  description: string;
-  parameters: Record<string, unknown>; // JSON Schema
-}
-
-// Streaming events
-export type ChatStreamEvent =
-  | { type: 'text'; content: string }
-  | { type: 'thinking'; content: string }
-  | { type: 'tool_call'; toolCall: ToolCall }
-  | { type: 'error'; error: string }
-  | { type: 'done'; usage?: { promptTokens: number; completionTokens: number } };
-
 // AI Session types
 export interface AISession {
   id: string;
   title: string;
   agentId: string;
   scope: AISessionScope;
+  /**
+   * The scope target (terminal/workspace) this chat is bound to no longer
+   * exists. The record and its active pointer stay intact so `/chats` can
+   * list the chat and offer a rebind; the flag clears when the chat is
+   * rebound or its target becomes live again.
+   */
+  scopeDangling?: boolean;
+  /**
+   * Title of the workspace this chat was bound to at bind time. Used only as a
+   * display fallback when the workspace is gone/dangling; the live workspace
+   * title always wins while it exists. Deliberately local-only (never synced).
+   */
+  workspaceNameSnapshot?: string;
   messages: ChatMessage[];
   contextCompaction?: AISessionContextCompaction;
   externalSessionId?: string;
@@ -287,6 +331,8 @@ export interface ExternalAgentConfig {
   cursorAuthMode?: CursorAuthMode;
   /** Experimental Codex transport. Missing values keep the existing SDK behavior. */
   codexRuntime?: CodexRuntime;
+  /** Opt in to optional structured questions for supported native runtimes. */
+  allowNativeUserQuestions?: boolean;
   /**
    * Grok Build transport. Missing values default to ACP (`grok agent stdio`).
    * `streaming-json` is the original headless `grok -p --output-format streaming-json` path.
@@ -347,8 +393,8 @@ export interface DiscoveredAgent {
   /** @deprecated Legacy discovery field from the pre-SDK migration. */
   acpCommand?: string;
   acpArgs?: string[];
-  /** SDK backend key (claude|codex|copilot|cursor|codebuddy|opencode|grok|mimo) — the routing value. */
-  sdkBackend?: 'claude' | 'codex' | 'copilot' | 'cursor' | 'codebuddy' | 'opencode' | 'grok' | 'mimo';
+  /** SDK backend key (claude|codex|copilot|agy|cursor|codebuddy|opencode|grok|mimo) — the routing value. */
+  sdkBackend?: 'claude' | 'codex' | 'copilot' | 'agy' | 'cursor' | 'codebuddy' | 'opencode' | 'grok' | 'mimo';
   /** Absolute resolved CLI path (preferred over `path`). */
   binPath?: string;
   installed?: boolean;
@@ -357,7 +403,7 @@ export interface DiscoveredAgent {
 }
 
 // Web Search types
-export type WebSearchProviderId = 'tavily' | 'exa' | 'bocha' | 'zhipu' | 'searxng';
+export type WebSearchProviderId = 'tavily' | 'exa' | 'bocha' | 'deepseek' | 'zhipu' | 'searxng';
 
 export interface WebSearchConfig {
   providerId: WebSearchProviderId;
@@ -371,6 +417,7 @@ export const WEB_SEARCH_PROVIDER_PRESETS: Record<WebSearchProviderId, { name: st
   tavily: { name: 'Tavily', defaultApiHost: 'https://api.tavily.com', requiresApiKey: true },
   exa: { name: 'Exa', defaultApiHost: 'https://api.exa.ai', requiresApiKey: true },
   bocha: { name: 'Bocha', defaultApiHost: 'https://api.bochaai.com', requiresApiKey: true },
+  deepseek: { name: 'DeepSeek', defaultApiHost: 'https://api.deepseek.com', requiresApiKey: true },
   zhipu: { name: 'Zhipu', defaultApiHost: 'https://open.bigmodel.cn/api/paas/v4', requiresApiKey: true },
   searxng: { name: 'SearXNG', defaultApiHost: '', requiresApiKey: false },
 };
@@ -400,7 +447,8 @@ export interface AISettings {
   commandBlocklist: string[];    // global command blocklist patterns
   commandTimeout: number;        // seconds, default 60
   responseIdleTimeout: number;   // seconds without response data, default 120
-  maxIterations: number;         // doom loop prevention, default 20
+  maxIterations: number;         // doom loop prevention, default 200
+  toolOutputMaxChars?: number;   // inline tool result character cap for built-in AI, default 24000
   webSearchConfig?: WebSearchConfig;
 }
 
@@ -415,6 +463,8 @@ export const DEFAULT_COMMAND_TIMEOUT_SECONDS = 60;
 export const MAX_COMMAND_TIMEOUT_SECONDS = 24 * 60 * 60;
 export const DEFAULT_RESPONSE_IDLE_TIMEOUT_SECONDS = 2 * 60;
 export const MAX_RESPONSE_IDLE_TIMEOUT_SECONDS = 24 * 60 * 60;
+export const DEFAULT_MAX_ITERATIONS = 200;
+export const MAX_MAX_ITERATIONS = 1000;
 
 export function normalizeCommandTimeoutSeconds(value: number): number {
   if (!Number.isFinite(value)) return DEFAULT_COMMAND_TIMEOUT_SECONDS;
@@ -426,34 +476,116 @@ export function normalizeResponseIdleTimeoutSeconds(value: number): number {
   return Math.min(MAX_RESPONSE_IDLE_TIMEOUT_SECONDS, Math.max(1, value));
 }
 
-export const DEFAULT_AI_SETTINGS: AISettings = {
-  providers: [],
-  activeProviderId: '',
-  activeModelId: '',
-  globalPermissionMode: 'confirm',
-  toolIntegrationMode: 'mcp',
-  externalAgents: [],
-  defaultAgentId: 'catty',
-  commandBlocklist: [...DEFAULT_COMMAND_BLOCKLIST],
-  commandTimeout: DEFAULT_COMMAND_TIMEOUT_SECONDS,
-  responseIdleTimeout: DEFAULT_RESPONSE_IDLE_TIMEOUT_SECONDS,
-  maxIterations: 20,
-};
+export function normalizeMaxIterations(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_MAX_ITERATIONS;
+  return Math.min(MAX_MAX_ITERATIONS, Math.max(1, Math.floor(value)));
+}
 
 export interface ProviderPreset {
   name: string;
   defaultBaseURL: string;
   modelsEndpoint?: string;
   defaultModels?: readonly string[];
+  /** Official sponsor / partner signup URL shown in the provider picker and config form. */
+  sponsorUrl?: string;
+  /**
+   * The service fixes the wire protocol instead of exposing it as a user
+   * choice. Hide those controls and ignore stored overrides so a stale config
+   * cannot route requests the wrong way.
+   */
+  fixedProtocol?: boolean;
+  /**
+   * Native protocol per model for fixed-protocol services. Unknown ids fall
+   * back to Chat Completions, which every OpenCode Go text model serves.
+   */
+  modelProtocols?: Readonly<Record<string, FixedModelProtocol>>;
+  /** Endpoint prefix per native protocol for fixed-protocol services. */
+  protocolBaseURLs?: Partial<Record<FixedModelProtocol, string>>;
 }
+
+/** Wire protocol a fixed-protocol provider uses for one model. */
+export type FixedModelProtocol = 'chat' | 'responses' | 'messages' | 'google';
 
 // Provider presets for quick setup
 export const PROVIDER_PRESETS: Record<AIProviderId, ProviderPreset> = {
+  hualong: {
+    name: 'HuaLongAI',
+    defaultBaseURL: 'https://api.hualong.online/v1',
+    modelsEndpoint: '/models',
+    defaultModels: ['deepseek-v4.1-flash'],
+    sponsorUrl: 'https://netcatty.hualong-ai.com/',
+  },
+  zhenapi: {
+    name: 'ZhenAPI',
+    defaultBaseURL: 'https://api.zhenapi.ai/v1',
+    modelsEndpoint: '/models',
+    defaultModels: ['gpt-6.2-sol', 'claude-sonnet-5-5', 'deepseek-flash'],
+    sponsorUrl: 'https://zhenapi.ai/p/netcatty',
+  },
   openai: { name: 'OpenAI', defaultBaseURL: 'https://api.openai.com/v1', modelsEndpoint: '/models' },
   anthropic: { name: 'Anthropic', defaultBaseURL: 'https://api.anthropic.com', modelsEndpoint: '/v1/models' },
   google: { name: 'Google AI', defaultBaseURL: 'https://generativelanguage.googleapis.com/v1beta' },
   ollama: { name: 'Ollama', defaultBaseURL: 'http://localhost:11434/v1', modelsEndpoint: '/models' },
   openrouter: { name: 'OpenRouter', defaultBaseURL: 'https://openrouter.ai/api/v1', modelsEndpoint: '/models' },
+  'opencode-go': {
+    name: 'OpenCode Go',
+    defaultBaseURL: 'https://opencode.ai/inference/go/openai/v1',
+    modelsEndpoint: '/models',
+    fixedProtocol: true,
+    // OpenCode Go serves every text model through all four gateways, but each
+    // model has a native API that preserves its own reasoning/tool features.
+    modelProtocols: {
+      'grok-4.7': 'responses',
+      'gpt-5.6-luna': 'responses',
+      'gpt-6-luna': 'responses',
+      'muse-spark-1.2-contributor': 'responses',
+      'muse-spark-1.3-contributor': 'responses',
+      'claude-haiku-5-5': 'messages',
+      'minimax-m3': 'messages',
+      'qwen3.8-max': 'messages',
+      'qwen3.8-flash': 'messages',
+      'qwen3.7-plus': 'messages',
+      'qwen4-max': 'messages',
+      'gemini-4-argon': 'google',
+    },
+    protocolBaseURLs: {
+      chat: 'https://opencode.ai/inference/go/openai/v1',
+      responses: 'https://opencode.ai/inference/go/openai/v1',
+      messages: 'https://opencode.ai/inference/go/anthropic/v1',
+      google: 'https://opencode.ai/inference/go/google/v1beta',
+    },
+    defaultModels: [
+      'deepseek-v4.1-flash',
+      'deepseek-v4-pro',
+      'glm-5.3',
+      'glm-5.3-flash',
+      'glm-5.2',
+      'kimi-k3',
+      'kimi-k3.1-pro',
+      'kimi-k2.7-code',
+      'qwen4-max',
+      'qwen3.8-max',
+      'qwen3.8-flash',
+      'qwen3.7-plus',
+      'minimax-m3',
+      'minimax-m3.1-flash',
+      'mimo-v2.6-pro',
+      'mimo-v2.6-flash',
+      'grok-4.7',
+      'gpt-5.6-luna',
+      'gpt-6-luna',
+      'claude-haiku-5-5',
+      'gemini-4-argon',
+      'longcat-2.0',
+      'step-5-preview',
+      'hy4',
+      'hy3',
+      'beam-free',
+      'iceman-contributor-free',
+      'longcat-2.5-free',
+      'hy4-flash-free',
+    ],
+  },
   qwen: {
     name: 'Qwen',
     defaultBaseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
@@ -559,25 +691,76 @@ export interface AgentModelPreset {
 
 const CLAUDE_REASONING_LEVELS = ['low', 'medium', 'high', 'max'] as const;
 
+// Fallback presets used when the live catalog (SDK listModels) is unavailable.
+// Mirrors the live model picker catalog observed 2026-10-10 (claude CLI
+// 2.1.296); ids are explicit model ids sent to the CLI verbatim and were
+// verified against the binary's model-id strings and alias table
+// (opus/sonnet/haiku → claude-*-5-5, fable → claude-fable-5-1). Live
+// discovery supersedes this list whenever it succeeds. `default` has no
+// fixed alias target and keeps the CLI's own neutral label. Explicit IDs
+// preserve a saved bare selection so CLI/settings effort remains in control.
 export const CLAUDE_MODEL_PRESETS: AgentModelPreset[] = [
   {
     id: 'default',
-    name: 'Opus 4.6',
+    name: 'Default (recommended)',
     description: 'Recommended',
     thinkingLevels: [...CLAUDE_REASONING_LEVELS],
     defaultThinkingLevel: 'medium',
   },
   {
-    id: 'sonnet',
-    name: 'Sonnet 4.6',
+    id: 'claude-opus-5-5',
+    name: 'Opus 5.5',
+    description: 'Flagship',
+    thinkingLevels: [...CLAUDE_REASONING_LEVELS],
+    defaultThinkingLevel: 'medium',
+    encodeDefaultThinking: false,
+  },
+  {
+    id: 'claude-fable-5-1',
+    name: 'Fable 5.1',
+    description: 'Latest Fable',
+  },
+  {
+    id: 'claude-sonnet-5-5',
+    name: 'Sonnet 5.5',
     description: 'Everyday tasks',
+    thinkingLevels: [...CLAUDE_REASONING_LEVELS],
+    defaultThinkingLevel: 'medium',
+    encodeDefaultThinking: false,
+  },
+  {
+    id: 'claude-haiku-5-5',
+    name: 'Haiku 5.5',
+    description: 'Fastest current',
+    thinkingLevels: [...CLAUDE_REASONING_LEVELS],
+    defaultThinkingLevel: 'low',
+    encodeDefaultThinking: false,
+  },
+  {
+    id: 'claude-haiku-4-5',
+    name: 'Haiku 4.5',
+    thinkingLevels: [...CLAUDE_REASONING_LEVELS],
+    defaultThinkingLevel: 'low',
+    encodeDefaultThinking: false,
+  },
+  { id: 'claude-sonnet-5', name: 'Sonnet 5' },
+  { id: 'claude-opus-5', name: 'Opus 5' },
+  { id: 'claude-fable-5', name: 'Fable 5' },
+  { id: 'claude-opus-4-8', name: 'Opus 4.8' },
+  { id: 'claude-opus-4-7', name: 'Opus 4.7' },
+  { id: 'claude-opus-4-6', name: 'Opus 4.6' },
+  { id: 'claude-sonnet-4-6', name: 'Sonnet 4.6' },
+  // Keep persisted pre-expansion selections valid. The installed CLI resolves
+  // these aliases, so their labels must not claim a particular generation.
+  {
+    id: 'sonnet',
+    name: 'Sonnet',
     thinkingLevels: [...CLAUDE_REASONING_LEVELS],
     defaultThinkingLevel: 'medium',
   },
   {
     id: 'haiku',
-    name: 'Haiku 4.5',
-    description: 'Fastest',
+    name: 'Haiku',
     thinkingLevels: [...CLAUDE_REASONING_LEVELS],
     defaultThinkingLevel: 'low',
   },
@@ -836,14 +1019,24 @@ export const OPENCODE_MODEL_PRESETS: AgentModelPreset[] = [
   { id: 'ollama/llama3.3', name: 'Ollama Llama 3.3' },
 ];
 
-// Curated MiMo Code models when live discovery is unavailable. IDs read from
-// the CLI's own catalog (`mimo serve` + `config.providers()`) on v0.1.15: the
-// vendor provider is `xiaomi` and ids are lower-case, provider-prefixed.
-// Live discovery still overrides.
+// First-time fallback for the GitHub Copilot backend. Copilot's live catalog
+// (SDK listModels) exposes the implicit `auto` model; without any preset a
+// live-listModels failure (CLI missing, not logged in, slow native CLI) left
+// the picker empty and the agent unusable. Live discovery still overrides.
+export const COPILOT_MODEL_PRESETS: AgentModelPreset[] = [
+  { id: 'auto', name: 'Auto', description: 'Automatic model selection' },
+];
+
+// Curated MiMo Code models when live discovery is unavailable. Verified
+// against the live catalog on 2026-10-10 (user-observed picker + harness);
+// the `auto` channel is excluded — the mimo driver filters it driver-side.
 export const MIMO_MODEL_PRESETS: AgentModelPreset[] = [
-  { id: 'xiaomi/mimo-v2.5', name: 'MiMo V2.5' },
+  { id: 'xiaomi/mimo-v2.6-pro-ultraspeed', name: 'MiMo V2.6 Pro UltraSpeed' },
   { id: 'xiaomi/mimo-v2.6-pro', name: 'MiMo V2.6 Pro' },
   { id: 'xiaomi/mimo-v2.6-flash', name: 'MiMo V2.6 Flash' },
+  { id: 'xiaomi/mimo-v2.5-pro-ultraspeed', name: 'MiMo V2.5 Pro UltraSpeed' },
+  { id: 'xiaomi/mimo-v2.5-pro', name: 'MiMo V2.5 Pro' },
+  { id: 'xiaomi/mimo-v2.5', name: 'MiMo V2.5' },
 ];
 
 // Curated Grok Build models when `grok models` is unavailable. IDs mirror the
@@ -877,6 +1070,14 @@ export const GROK_MODEL_PRESETS: AgentModelPreset[] = [
   },
 ];
 
+export const AGY_MODEL_PRESETS: AgentModelPreset[] = [
+  { id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+  { id: 'gemini-4-neon-medium', name: 'Gemini 4 Neon (Medium)' },
+  { id: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon (High)' },
+  { id: 'claude-opus-5-5-high', name: 'Claude Opus 5.5 (High)' },
+  { id: 'claude-sonnet-5-5-high', name: 'Claude Sonnet 5.5 (High)' },
+];
+
 export function getAgentModelPresets(
   agentCommand?: string,
   sdkBackend?: string,
@@ -886,11 +1087,13 @@ export function getAgentModelPresets(
   const backend = String(sdkBackend || '').trim().toLowerCase();
   if (backend === 'claude') return CLAUDE_MODEL_PRESETS;
   if (backend === 'codex') return CODEX_MODEL_PRESETS;
+  if (backend === 'agy') return AGY_MODEL_PRESETS;
   if (backend === 'cursor') return CURSOR_MODEL_PRESETS;
   if (backend === 'codebuddy') return CODEBUDDY_MODEL_PRESETS;
   if (backend === 'opencode') return OPENCODE_MODEL_PRESETS;
   if (backend === 'grok') return GROK_MODEL_PRESETS;
   if (backend === 'mimo') return MIMO_MODEL_PRESETS;
+  if (backend === 'copilot') return COPILOT_MODEL_PRESETS;
 
   if (!agentCommand) return [];
   // Split on both POSIX (/) and Windows (\) separators so command paths like
@@ -900,6 +1103,7 @@ export function getAgentModelPresets(
   const basename = agentCommand.split(/[\\/]/).pop()?.toLowerCase() ?? '';
   if (basename.startsWith('claude')) return CLAUDE_MODEL_PRESETS;
   if (basename.startsWith('codex')) return CODEX_MODEL_PRESETS;
+  if (basename === 'agy' || basename.startsWith('agy.')) return AGY_MODEL_PRESETS;
   // Cursor CLI login resolves to `cursor-agent` on PATH.
   if (
     basename.startsWith('cursor')
@@ -911,6 +1115,7 @@ export function getAgentModelPresets(
   if (basename.startsWith('opencode')) return OPENCODE_MODEL_PRESETS;
   if (basename.startsWith('grok')) return GROK_MODEL_PRESETS;
   if (basename.startsWith('mimo')) return MIMO_MODEL_PRESETS;
+  if (basename.startsWith('copilot')) return COPILOT_MODEL_PRESETS;
   return [];
 }
 

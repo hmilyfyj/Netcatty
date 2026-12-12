@@ -36,10 +36,13 @@ function createVaultService(ctx = {}) {
       if (bridgeErr) return bridgeErr;
       return invokeVaultAgent("host.get", { hostId: params.hostId });
     },
-    listHosts: async () => {
+    listHosts: async (params = {}) => {
       const bridgeErr = requireBridge();
       if (bridgeErr) return bridgeErr;
-      return invokeVaultAgent("host.list", {});
+      return invokeVaultAgent("host.list", {
+        query: params.query,
+        group: params.group,
+      });
     },
     openHost: async (params = {}) => {
       const bridgeErr = requireBridge();
@@ -47,6 +50,8 @@ function createVaultService(ctx = {}) {
       return invokeVaultAgent("host.open", {
         hostId: params.hostId,
         chatSessionId: params.chatSessionId,
+        newTab: params.newTab,
+        workspaceId: params.workspaceId,
       });
     },
     createHosts: async (params = {}) => {

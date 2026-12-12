@@ -1,3 +1,4 @@
+import { installBrowserLockFixture } from "./testSupport/browserLockFixture";
 import test from "node:test";
 import assert from "node:assert/strict";
 
@@ -37,6 +38,8 @@ function installLocalStorage(): LocalStorageMock {
   });
   return localStorage;
 }
+
+installBrowserLockFixture();
 
 const localStorage = installLocalStorage();
 const {
@@ -368,6 +371,7 @@ test("buildSyncPayload includes AI configuration settings", () => {
   localStorage.setItem(storageKeys.STORAGE_KEY_AI_COMMAND_TIMEOUT, "120");
   localStorage.setItem(storageKeys.STORAGE_KEY_AI_RESPONSE_IDLE_TIMEOUT, "600");
   localStorage.setItem(storageKeys.STORAGE_KEY_AI_MAX_ITERATIONS, "10");
+  localStorage.setItem(storageKeys.STORAGE_KEY_AI_TOOL_OUTPUT_MAX_CHARS, "64000");
   localStorage.setItem(storageKeys.STORAGE_KEY_AI_AGENT_MODEL_MAP, JSON.stringify({ codex: "gpt-test" }));
   localStorage.setItem(storageKeys.STORAGE_KEY_AI_AGENT_PROVIDER_MAP, JSON.stringify({ catty: "openai-main" }));
   localStorage.setItem(storageKeys.STORAGE_KEY_AI_AGENT_THINKING_MAP, JSON.stringify({ catty: "high" }));
@@ -390,6 +394,7 @@ test("buildSyncPayload includes AI configuration settings", () => {
     commandTimeout: 120,
     responseIdleTimeout: 600,
     maxIterations: 10,
+    toolOutputMaxChars: 64_000,
     agentModelMap: { codex: "gpt-test" },
     agentProviderMap: { catty: "openai-main" },
     agentThinkingMap: { catty: "high" },
@@ -410,6 +415,14 @@ test("AI response wait time is syncable for auto-sync detection", () => {
   assert.ok(
     (SYNCABLE_SETTING_STORAGE_KEYS as readonly string[]).includes(
       storageKeys.STORAGE_KEY_AI_RESPONSE_IDLE_TIMEOUT,
+    ),
+  );
+});
+
+test("AI tool output limit is syncable for auto-sync detection", () => {
+  assert.ok(
+    (SYNCABLE_SETTING_STORAGE_KEYS as readonly string[]).includes(
+      storageKeys.STORAGE_KEY_AI_TOOL_OUTPUT_MAX_CHARS,
     ),
   );
 });
@@ -449,6 +462,30 @@ test("note appearance settings survive sync and trigger auto-sync", async () => 
   assert.equal(localStorage.getItem(storageKeys.STORAGE_KEY_VAULT_NOTES_FONT_FAMILY), "Menlo, monospace");
   assert.equal(localStorage.getItem(storageKeys.STORAGE_KEY_VAULT_NOTES_FONT_SIZE), "16");
   assert.equal(localStorage.getItem(storageKeys.STORAGE_KEY_VAULT_NOTES_CODE_FONT_SIZE), "14");
+});
+
+test("buildSyncPayload round-trips the global default proxy profile", async () => {
+  localStorage.clear();
+  const absent = buildSyncPayload(vault([]));
+  assert.equal(absent.settings?.defaultProxyProfileId, undefined);
+
+  localStorage.setItem(storageKeys.STORAGE_KEY_GLOBAL_DEFAULT_PROXY_PROFILE, "proxy-1");
+  const selected = buildSyncPayload(vault([]));
+  assert.equal(selected.settings?.defaultProxyProfileId, "proxy-1");
+
+  localStorage.setItem(storageKeys.STORAGE_KEY_GLOBAL_DEFAULT_PROXY_PROFILE, "");
+  const cleared = buildSyncPayload(vault([]));
+  assert.equal(cleared.settings?.defaultProxyProfileId, "");
+
+  localStorage.clear();
+  await applySyncPayload(selected, { importVaultData: () => {} });
+  assert.equal(localStorage.getItem(storageKeys.STORAGE_KEY_GLOBAL_DEFAULT_PROXY_PROFILE), "proxy-1");
+
+  await applySyncPayload(cleared, { importVaultData: () => {} });
+  assert.equal(localStorage.getItem(storageKeys.STORAGE_KEY_GLOBAL_DEFAULT_PROXY_PROFILE), "");
+  assert.ok((SYNCABLE_SETTING_STORAGE_KEYS as readonly string[]).includes(
+    storageKeys.STORAGE_KEY_GLOBAL_DEFAULT_PROXY_PROFILE,
+  ));
 });
 
 test("buildSyncPayload includes host tree sidebar visibility setting", () => {
@@ -746,6 +783,7 @@ test("applySyncPayload restores AI configuration settings", async () => {
         commandTimeout: 30,
         responseIdleTimeout: 900,
         maxIterations: 5,
+        toolOutputMaxChars: 80_000,
         agentModelMap: { claude: "claude-test" },
         agentProviderMap: { catty: "anthropic-main" },
         webSearchConfig: webSearch,
@@ -767,6 +805,7 @@ test("applySyncPayload restores AI configuration settings", async () => {
   assert.equal(localStorage.getItem(storageKeys.STORAGE_KEY_AI_COMMAND_TIMEOUT), "30");
   assert.equal(localStorage.getItem(storageKeys.STORAGE_KEY_AI_RESPONSE_IDLE_TIMEOUT), "900");
   assert.equal(localStorage.getItem(storageKeys.STORAGE_KEY_AI_MAX_ITERATIONS), "5");
+  assert.equal(localStorage.getItem(storageKeys.STORAGE_KEY_AI_TOOL_OUTPUT_MAX_CHARS), "80000");
   assert.deepEqual(JSON.parse(localStorage.getItem(storageKeys.STORAGE_KEY_AI_AGENT_MODEL_MAP)!), { claude: "claude-test" });
   assert.deepEqual(JSON.parse(localStorage.getItem(storageKeys.STORAGE_KEY_AI_AGENT_PROVIDER_MAP)!), { catty: "anthropic-main" });
   assert.deepEqual(JSON.parse(localStorage.getItem(storageKeys.STORAGE_KEY_AI_WEB_SEARCH)!), webSearch);
@@ -1420,6 +1459,26 @@ test("hasCloudSyncEntityData ignores settings-only payloads for empty-vault reco
   );
 });
 
+test("surviving browser bookmarks do not suppress empty-vault recovery", () => {
+  const local: SyncPayload = {
+    ...vault([]), syncedAt: 1,
+    browserBookmarks: [{
+      id: "app", title: "App", url: "https://app.example.com/", scope: "all-hosts",
+      hostId: null, icon: "A", color: "#247969", order: 0, createdAt: 1, updatedAt: 1,
+    }],
+  };
+  assert.equal(hasMeaningfulCloudSyncData(local), true, "bookmarks must remain syncable");
+  assert.equal(hasCloudSyncEntityData(local), false);
+  const host = {
+    id: "remote", label: "Remote", hostname: "remote.example.com", username: "test",
+    port: 22, protocol: "ssh" as const, tags: [], os: "linux" as const,
+  };
+  for (const hosts of [[host], [host, { ...host, id: "second" }]]) {
+    assert.equal(shouldPromptCloudVaultRecovery(local, { ...vault([]), hosts, syncedAt: 2 }), true);
+  }
+  assert.equal(shouldPromptCloudVaultRecovery({ ...vault([]), syncedAt: 1 }, local), false);
+});
+
 test("shouldPromptCloudVaultRecovery ignores settings-only remote payloads", () => {
   const settingsOnlyPayload: SyncPayload = {
     hosts: [],
@@ -1665,6 +1724,50 @@ test("terminal auto-close preference survives sync round-trip", async () => {
 
   const restored = JSON.parse(localStorage.getItem(storageKeys.STORAGE_KEY_TERM_SETTINGS)!);
   assert.equal(restored.autoCloseOnExit, false);
+});
+
+test("inbound sync does not resurrect the materialized auto-close default after the marker", async () => {
+  localStorage.setItem(storageKeys.STORAGE_KEY_TERM_AUTO_CLOSE_EXIT_MIGRATED, "true");
+  try {
+    localStorage.setItem(
+      storageKeys.STORAGE_KEY_TERM_SETTINGS,
+      JSON.stringify({ autoCloseOnExit: false, scrollback: 3000 }),
+    );
+
+    await applySyncPayload({
+      hosts: [],
+      keys: [],
+      identities: [],
+      snippets: [],
+      customGroups: [],
+      syncedAt: 1,
+      settings: { terminalSettings: { autoCloseOnExit: true } },
+    }, { importVaultData: () => {} });
+
+    const resurrected = JSON.parse(localStorage.getItem(storageKeys.STORAGE_KEY_TERM_SETTINGS)!);
+    assert.equal(resurrected.autoCloseOnExit, false);
+    assert.equal(resurrected.scrollback, 3000);
+
+    // An explicit opt-in made after the migration round-trips with a marker.
+    localStorage.setItem(
+      storageKeys.STORAGE_KEY_TERM_SETTINGS,
+      JSON.stringify({ autoCloseOnExit: true, scrollback: 3000 }),
+    );
+    const optedIn = buildSyncPayload(vault());
+    assert.equal(optedIn.settings?.autoCloseOnExitDefaultMigrated, true);
+    assert.equal(optedIn.settings?.terminalSettings?.autoCloseOnExit, true);
+
+    localStorage.setItem(
+      storageKeys.STORAGE_KEY_TERM_SETTINGS,
+      JSON.stringify({ autoCloseOnExit: false, scrollback: 3000 }),
+    );
+    await applySyncPayload(optedIn, { importVaultData: () => {} });
+    const restoredChoice = JSON.parse(localStorage.getItem(storageKeys.STORAGE_KEY_TERM_SETTINGS)!);
+    assert.equal(restoredChoice.autoCloseOnExit, true);
+    assert.equal(localStorage.getItem(storageKeys.STORAGE_KEY_TERM_AUTO_CLOSE_EXIT_MIGRATED), "true");
+  } finally {
+    localStorage.removeItem(storageKeys.STORAGE_KEY_TERM_AUTO_CLOSE_EXIT_MIGRATED);
+  }
 });
 
 test("terminal disconnected notice preference survives sync round-trip", async () => {
@@ -2150,6 +2253,76 @@ test("missing local shell settings and invalid tabs preserve existing settings",
   assert.equal((await buildSyncPayload(vault())).settings?.localShellSidePanelAutoOpenTab, undefined);
 });
 
+test("packed download preferences round-trip independently of upload compression", async () => {
+  const downloadKey = storageKeys.STORAGE_KEY_SFTP_USE_PACKED_DOWNLOAD;
+  const uploadKey = storageKeys.STORAGE_KEY_SFTP_USE_COMPRESSED_UPLOAD;
+  assert.ok((SYNCABLE_SETTING_STORAGE_KEYS as readonly string[]).includes(downloadKey));
+
+  for (const enabled of [true, false]) {
+    localStorage.clear();
+    localStorage.setItem(downloadKey, String(enabled));
+    localStorage.setItem(uploadKey, String(!enabled));
+    const payload = buildSyncPayload(vault());
+    assert.equal(payload.settings?.sftpUsePackedDownload, enabled);
+    assert.equal(payload.settings?.sftpUseCompressedUpload, !enabled);
+
+    localStorage.clear();
+    await applySyncPayload(payload, { importVaultData: () => {} });
+    assert.equal(localStorage.getItem(downloadKey), String(enabled));
+    assert.equal(localStorage.getItem(uploadKey), String(!enabled));
+  }
+});
+
+test("legacy and invalid packed download settings preserve the local preference", async () => {
+  const key = storageKeys.STORAGE_KEY_SFTP_USE_PACKED_DOWNLOAD;
+  const payload = buildSyncPayload(vault());
+  assert.equal(payload.settings?.sftpUsePackedDownload, undefined);
+
+  localStorage.setItem(key, "false");
+  await applySyncPayload(payload, { importVaultData: () => {} });
+  assert.equal(localStorage.getItem(key), "false");
+
+  for (const invalid of ["true", "false", 1, null]) {
+    await applySyncPayload({
+      ...payload,
+      settings: { sftpUsePackedDownload: invalid },
+    } as unknown as SyncPayload, { importVaultData: () => {} });
+    assert.equal(localStorage.getItem(key), "false");
+  }
+});
+
+test("tree folder double-click preference round-trips in sync payloads and preserves local value on missing or invalid input", async () => {
+  const key = storageKeys.STORAGE_KEY_SFTP_TREE_DOUBLE_CLICK_BEHAVIOR;
+  assert.ok((SYNCABLE_SETTING_STORAGE_KEYS as readonly string[]).includes(key));
+
+  for (const behavior of ["navigate", "expand"] as const) {
+    localStorage.clear();
+    localStorage.setItem(key, behavior);
+    const payload = buildSyncPayload(vault());
+    assert.equal(payload.settings?.sftpTreeDoubleClickBehavior, behavior);
+
+    localStorage.clear();
+    await applySyncPayload(payload, { importVaultData: () => {} });
+    assert.equal(localStorage.getItem(key), behavior);
+  }
+
+  localStorage.clear();
+  const emptyPayload = buildSyncPayload(vault());
+  assert.equal(emptyPayload.settings?.sftpTreeDoubleClickBehavior, undefined);
+
+  localStorage.setItem(key, "expand");
+  await applySyncPayload(emptyPayload, { importVaultData: () => {} });
+  assert.equal(localStorage.getItem(key), "expand");
+
+  for (const invalid of ["open", "transfer", 1, null]) {
+    await applySyncPayload({
+      ...emptyPayload,
+      settings: { sftpTreeDoubleClickBehavior: invalid },
+    } as unknown as SyncPayload, { importVaultData: () => {} });
+    assert.equal(localStorage.getItem(key), "expand");
+  }
+});
+
 test("old bottom tab preference is ignored by settings export and import", async () => {
   localStorage.clear();
   const legacyKey = "netcatty_tab_bar_position_v1";
@@ -2248,3 +2421,18 @@ test('sync prepares header encryption once before importing and leaves input unc
   assert.equal(JSON.stringify(payload), original);
   assert.deepEqual(JSON.parse(localStorage.getItem(storageKeys.STORAGE_KEY_AI_PROVIDERS)!)[0].customHeaders, { 'X-Tenant': sealed });
 });
+
+for (const key of [
+  storageKeys.STORAGE_KEY_SFTP_DEFAULT_DOWNLOAD_DIR,
+  storageKeys.STORAGE_KEY_SFTP_LAST_DOWNLOAD_DIR,
+]) {
+  test(`SFTP download folder ${key} stays device-local and is never synced`, async () => {
+    assert.equal((SYNCABLE_SETTING_STORAGE_KEYS as readonly string[]).includes(key), false);
+    localStorage.clear();
+    localStorage.setItem(key, "/Users/me/server-files");
+    const payload = buildSyncPayload(vault());
+    assert.equal(JSON.stringify(payload).includes("/Users/me/server-files"), false);
+    await applySyncPayload(payload, { importVaultData: () => {} });
+    assert.equal(localStorage.getItem(key), "/Users/me/server-files");
+  });
+}

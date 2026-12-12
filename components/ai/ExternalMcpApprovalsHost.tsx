@@ -4,8 +4,10 @@
  * even when the Catty AI side panel has never been opened.
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
-import { ToolCall } from '../ai-elements/tool-call';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+const ToolCall = lazy(() =>
+  import('../ai-elements/tool-call').then((mod) => ({ default: mod.ToolCall })),
+);
 import { Button } from '../ui/button';
 import {
   onApprovalCleared,
@@ -20,6 +22,13 @@ import {
   resolveCapabilityId,
 } from '../../infrastructure/ai/harness/permissionGrants';
 import { useI18n } from '../../application/i18n/I18nProvider';
+import { AI_STATE_CHANGED_EVENT } from '../../application/state/aiStateEvents';
+import {
+  externalMcpApprovalToolLabel,
+  notifyExternalMcpApproval,
+  publishExternalMcpApprovalAlertMode,
+} from '../../application/state/externalMcpApprovalAlert';
+import { STORAGE_KEY_AI_EXTERNAL_MCP_APPROVAL_ALERT } from '../../infrastructure/config/storageKeys';
 
 const EXTERNAL_MCP_CHAT_SESSION_ID = '__external_mcp__';
 
@@ -31,19 +40,37 @@ function isExternalMcpApproval(request: ApprovalRequest): boolean {
 export const ExternalMcpApprovalsHost: React.FC = () => {
   const { t } = useI18n();
   const [pendingApprovals, setPendingApprovals] = useState<Map<string, ApprovalRequest>>(new Map());
+  const alertedIdsRef = useRef(new Set<string>());
+
+  useEffect(() => {
+    const pushMode = () => {
+      publishExternalMcpApprovalAlertMode();
+    };
+    pushMode();
+    const onChange = (event: Event) => {
+      const key = (event as CustomEvent<{ key?: string }>).detail?.key;
+      if (key === STORAGE_KEY_AI_EXTERNAL_MCP_APPROVAL_ALERT) pushMode();
+    };
+    window.addEventListener(AI_STATE_CHANGED_EVENT, onChange);
+    return () => window.removeEventListener(AI_STATE_CHANGED_EVENT, onChange);
+  }, []);
 
   useEffect(() => {
     const handler = (request: ApprovalRequest) => {
       if (!isExternalMcpApproval(request)) return;
       setPendingApprovals((prev) => new Map(prev).set(request.toolCallId, request));
+      if (alertedIdsRef.current.has(request.toolCallId)) return;
+      alertedIdsRef.current.add(request.toolCallId);
+      notifyExternalMcpApproval(request, t);
     };
     const unsub = onApprovalRequest(handler);
     replayPendingApprovals(handler);
     return unsub;
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     return onApprovalCleared((clearedIds) => {
+      for (const id of clearedIds) alertedIdsRef.current.delete(id);
       setPendingApprovals((prev) => {
         const next = new Map(prev);
         for (const id of clearedIds) next.delete(id);
@@ -128,20 +155,22 @@ export const ExternalMcpApprovalsHost: React.FC = () => {
         <div className="space-y-2">
           {entries.map(([id, req]) => (
             <div key={id} className="space-y-1.5">
-              <ToolCall
-                name={req.toolName}
-                args={req.args}
-                approvalTarget={req.target}
-                isLoading={false}
-                isInterrupted={false}
-                approvalStatus="pending"
-                approvalId={id}
-                onApproveOnce={() => handleApproveOnce(id)}
-                onAlwaysAllow={req.target && !req.target.hostId ? undefined : () => handleAlwaysAllow(id, req)}
-                onReject={() => handleReject(id)}
-                alwaysAllowLabel={req.target?.hostId ? t('ai.externalMcp.allowCommandOnHost') : undefined}
-                alwaysAllowTitle={req.target?.hostId ? t('ai.externalMcp.allowCommandOnHostHint') : undefined}
-              />
+              <Suspense fallback={null}>
+                <ToolCall
+                  name={externalMcpApprovalToolLabel(req.toolName)}
+                  args={req.args}
+                  approvalTarget={req.target}
+                  isLoading={false}
+                  isInterrupted={false}
+                  approvalStatus="pending"
+                  approvalId={id}
+                  onApproveOnce={() => handleApproveOnce(id)}
+                  onAlwaysAllow={req.target && !req.target.hostId ? undefined : () => handleAlwaysAllow(id, req)}
+                  onReject={() => handleReject(id)}
+                  alwaysAllowLabel={req.target?.hostId ? t('ai.externalMcp.allowCommandOnHost') : undefined}
+                  alwaysAllowTitle={req.target?.hostId ? t('ai.externalMcp.allowCommandOnHostHint') : undefined}
+                />
+              </Suspense>
               {(req.allowSession || req.target?.hostId) && (
                 <div className="space-y-1.5">
                   <div className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground/60">

@@ -3,7 +3,32 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { fitLargeToolResultForModel } from './harness/toolResultFitting';
 import type { GroupConfig, Host, ManagedSource, PortForwardingRule, ProxyProfile, Snippet, VaultNote } from '../../domain/models';
-import { handleVaultAgentOp, runSerializedVaultAgentRequest, type VaultAgentApiDeps } from './vaultAgentBridgeClient';
+import { handleVaultAgentOp, runSerializedVaultAgentRequest, sanitizeHostForAgent, shouldBypassVaultAgentSerialization, type VaultAgentApiDeps } from './vaultAgentBridgeClient';
+
+it('terminal reconnect is immediate and leaves vault mutations serialized', () => {
+  assert.equal(shouldBypassVaultAgentSerialization('session.reconnect', {}), true);
+  assert.equal(shouldBypassVaultAgentSerialization('host.update', {}), false);
+  assert.equal(shouldBypassVaultAgentSerialization('session.inspectRecovery', {}), true);
+});
+
+it('expired reconnect requests cannot execute after a delayed renderer delivery', async () => {
+  let called = false;
+  const result = await handleVaultAgentOp('session.reconnect', { sessionId: 's', expiresAt: Date.now() - 1000 }, {
+    reconnectSession: () => { called = true; return { ok: true }; },
+  } as VaultAgentApiDeps);
+  assert.equal(result.code, 'RECONNECT_EXPIRED');
+  assert.equal(result.started, false);
+  assert.equal(called, false);
+});
+
+it('session reconnect forwards runtime acknowledgement without claiming a connection', async () => {
+  const result = await handleVaultAgentOp('session.reconnect', { sessionId: 's' }, {
+    reconnectSession: (id) => ({ ok: true, sessionId: id, started: true, status: 'reconnecting' }),
+  } as VaultAgentApiDeps);
+  assert.equal(result.status, 'reconnecting');
+  assert.equal(result.sessionId, 's');
+  assert.equal((await handleVaultAgentOp('session.reconnect', { sessionId: 's' }, {} as VaultAgentApiDeps)).started, false);
+});
 
 type DepsSeed = {
   hosts?: Host[];
@@ -381,6 +406,19 @@ describe('handleVaultAgentOp vault notes', () => {
 });
 
 describe('handleVaultAgentOp vault hosts', () => {
+  it('host.open preserves workspace placement and rejects malformed targets before opening', async () => {
+    const host: Host = { id: 'workspace-host', label: 'test', tags: [], os: 'linux', hostname: 'example.com', port: 22, username: 'ops' };
+    const calls: unknown[] = [];
+    const deps = createDeps({ hosts: [host], openHost: (openedHost, _external, options) => {
+      calls.push(options);
+      return { ok: true, sessionId: 'workspace-session', host: openedHost, workspaceId: 'ws-1' };
+    } });
+    const result = await handleVaultAgentOp('host.open', { hostId: host.id, workspaceId: 'current', newTab: true }, deps);
+    assert.equal(result.workspaceId, 'ws-1');
+    assert.deepEqual(calls, [{ workspaceId: 'current' }]);
+    assert.equal((await handleVaultAgentOp('host.open', { hostId: host.id, workspaceId: '' }, deps)).ok, false);
+    assert.equal(calls.length, 1);
+  });
   const csvText = [
     'Label,Hostname,Port,Username,Groups',
     'web-1,10.0.0.10,22,deploy,prod/web',
@@ -402,6 +440,208 @@ describe('handleVaultAgentOp vault hosts', () => {
     assert.equal(hosts?.length, 1);
     assert.equal(hosts?.[0]?.hostname, '10.0.0.1');
     assert.equal('password' in (hosts?.[0] ?? {}), false);
+  });
+
+  describe('host.list filters', () => {
+    const hosts: Host[] = [
+      { id: 'h1', label: 'web-1', hostname: '10.0.0.1', username: 'deploy', port: 22, group: 'prod/web', tags: ['nginx'], os: 'linux' },
+      { id: 'h2', label: 'db-1', hostname: '10.0.0.2', username: 'root', port: 22, group: 'prod/db', tags: ['postgres'], os: 'linux' },
+      { id: 'h3', label: 'old-box', hostname: '10.0.0.3', username: 'root', port: 22, group: 'production-old', tags: [], os: 'linux' },
+      { id: 'h4', label: 'prod', hostname: '10.0.0.4', username: 'root', port: 22, tags: [], os: 'linux' },
+      { id: 'h5', label: 'root-host', hostname: '10.0.0.5', username: 'ops', port: 22, group: 'prod', tags: [], os: 'linux' },
+    ];
+
+    async function listIds(params: Record<string, unknown>): Promise<string[]> {
+      const result = await handleVaultAgentOp('host.list', params, createDeps({ hosts }));
+      assert.equal(result.ok, true);
+      return ((result as { hosts: Array<{ id: string }> }).hosts).map((host) => host.id);
+    }
+
+    it('returns every host when no filter is given', async () => {
+      assert.deepEqual(await listIds({}), ['h1', 'h2', 'h3', 'h4', 'h5']);
+      assert.deepEqual(await listIds({ query: '   ', group: '  ' }), ['h1', 'h2', 'h3', 'h4', 'h5']);
+    });
+
+    it('query matches label, hostname, username, and tags case-insensitively', async () => {
+      assert.deepEqual(await listIds({ query: 'WEB-1' }), ['h1']);
+      assert.deepEqual(await listIds({ query: '10.0.0.2' }), ['h2']);
+      assert.deepEqual(await listIds({ query: 'deploy' }), ['h1']);
+      assert.deepEqual(await listIds({ query: 'Postgres' }), ['h2']);
+    });
+
+    it('query requires every whitespace-separated word to match', async () => {
+      assert.deepEqual(await listIds({ query: 'root db' }), ['h2']);
+      assert.deepEqual(await listIds({ query: 'root nomatch' }), []);
+    });
+
+    it('query does not match group', async () => {
+      assert.deepEqual(await listIds({ query: 'production' }), []);
+      assert.deepEqual(await listIds({ query: 'prod/web' }), []);
+    });
+
+    it('group matches the group and its subgroups on a path boundary', async () => {
+      assert.deepEqual(await listIds({ group: 'prod' }), ['h1', 'h2', 'h5']);
+      assert.deepEqual(await listIds({ group: 'prod/db' }), ['h2']);
+      assert.deepEqual(await listIds({ group: 'production-old' }), ['h3']);
+    });
+
+    it('group tolerates surrounding whitespace and trailing slashes', async () => {
+      assert.deepEqual(await listIds({ group: ' prod/ ' }), ['h1', 'h2', 'h5']);
+      assert.deepEqual(await listIds({ group: 'prod/db//' }), ['h2']);
+    });
+
+    it('normalizes the group filter like saved group paths', async () => {
+      assert.deepEqual(await listIds({ group: '/prod' }), ['h1', 'h2', 'h5']);
+      assert.deepEqual(await listIds({ group: '/prod/web/' }), ['h1']);
+      assert.deepEqual(await listIds({ group: 'prod / web' }), ['h1']);
+      assert.deepEqual(await listIds({ group: 'prod\\web' }), ['h1']);
+      assert.deepEqual(await listIds({ group: 'prod//db' }), ['h2']);
+      // Normalizing never widens a path-boundary match.
+      assert.deepEqual(await listIds({ group: '/production-old' }), ['h3']);
+      assert.deepEqual(await listIds({ group: '/prod/we' }), []);
+    });
+
+    it('group is case-sensitive and ignores ungrouped hosts', async () => {
+      assert.deepEqual(await listIds({ group: 'PROD' }), []);
+      assert.equal((await listIds({ group: 'prod' })).includes('h4'), false);
+    });
+
+    it('treats missing, null and non-string filters as no filter', async () => {
+      const all = ['h1', 'h2', 'h3', 'h4', 'h5'];
+      assert.deepEqual(await listIds(undefined as unknown as Record<string, unknown>), all);
+      assert.deepEqual(await listIds(null as unknown as Record<string, unknown>), all);
+      assert.deepEqual(await listIds({ query: null, group: null }), all);
+      assert.deepEqual(await listIds({ query: undefined, group: undefined }), all);
+      assert.deepEqual(await listIds({ query: 123, group: { a: 1 } }), all);
+      assert.deepEqual(await listIds({ query: ['web'], group: ['prod'] }), all);
+      assert.deepEqual(await listIds({ group: '/' }), all);
+    });
+
+    it('treats query characters literally, not as a pattern', async () => {
+      assert.deepEqual(await listIds({ query: '10.0.0.1' }), ['h1']);
+      assert.deepEqual(await listIds({ query: '.*' }), []);
+      assert.deepEqual(await listIds({ query: '(' }), []);
+    });
+
+    it('does not crash on hosts with missing or malformed fields', async () => {
+      const messy = [
+        { id: 'm1', label: 'solo', hostname: 'solo.example.com', port: 22, tags: 'oops', os: 'linux' },
+        { id: 'm2', hostname: 'bare.example.com', port: 22, tags: null, os: 'linux' },
+        { id: 'm3', label: 'tagged', hostname: 'tagged.example.com', port: 22, tags: 5, os: 'linux' },
+      ] as unknown as Host[];
+      const result = await handleVaultAgentOp('host.list', { query: 'example' }, createDeps({ hosts: messy }));
+      assert.deepEqual((result as { hosts: Array<{ id: string }> }).hosts.map((h) => h.id), ['m1', 'm2', 'm3']);
+      const grouped = await handleVaultAgentOp('host.list', { group: 'prod' }, createDeps({ hosts: messy }));
+      assert.deepEqual((grouped as { hosts: unknown[] }).hosts, []);
+    });
+
+    it('returns an empty list, not an error, when nothing matches', async () => {
+      const result = await handleVaultAgentOp('host.list', { query: 'zzz' }, createDeps({ hosts }));
+      assert.deepEqual(result, { ok: true, hosts: [] });
+    });
+
+    it('matches hosts whose stored group path is noncanonical', async () => {
+      // Host Details saves a typed group verbatim apart from outer whitespace.
+      const stored: Host[] = [
+        { id: 'n1', label: 'api-1', hostname: '10.1.0.1', username: 'ops', port: 22, group: 'prod / web', tags: [], os: 'linux' },
+        { id: 'n2', label: 'db-2', hostname: '10.1.0.2', username: 'ops', port: 22, group: 'prod//db', tags: [], os: 'linux' },
+        { id: 'n3', label: 'misc', hostname: '10.1.0.3', username: 'ops', port: 22, group: 'production', tags: [], os: 'linux' },
+      ];
+      const list = async (group: string) => {
+        const result = await handleVaultAgentOp('host.list', { group }, createDeps({ hosts: stored }));
+        const typed = result as { hosts: Array<{ id: string }>; note?: string };
+        return { ids: typed.hosts.map((host) => host.id), note: typed.note };
+      };
+      // The exact stored value keeps working (it did before normalization).
+      assert.deepEqual(await list('prod / web'), { ids: ['n1'], note: undefined });
+      assert.deepEqual(await list('prod//db'), { ids: ['n2'], note: undefined });
+      // Canonical spellings find the same hosts instead of a false "exists but has no hosts".
+      assert.deepEqual(await list('prod/web'), { ids: ['n1'], note: undefined });
+      assert.deepEqual(await list('/prod/db/'), { ids: ['n2'], note: undefined });
+      // Parent filters still respect path boundaries.
+      assert.deepEqual(await list('prod'), { ids: ['n1', 'n2'], note: undefined });
+    });
+
+    describe('empty group results explain themselves', () => {
+      async function list(params: Record<string, unknown>, customGroups: string[] = []) {
+        const result = await handleVaultAgentOp('host.list', params, createDeps({ hosts, customGroups }));
+        assert.equal(result.ok, true);
+        return result as { ok: true; hosts: unknown[]; note?: string };
+      }
+
+      it('suggests the right case for a case-only mismatch', async () => {
+        const result = await list({ group: 'PROD' });
+        assert.deepEqual(result.hosts, []);
+        assert.equal(result.note, 'No group "PROD". Did you mean "prod"? Group names are case-sensitive.');
+        assert.equal(
+          (await list({ group: 'Prod/Web' })).note,
+          'No group "Prod/Web". Did you mean "prod/web"? Group names are case-sensitive.',
+        );
+      });
+
+      it('lists known group names for an unknown group, including groups that exist only through hosts', async () => {
+        // No saved groups: every name comes from host paths (vault_groups_list would return none).
+        const known = '"prod", "prod/db", "prod/web", "production-old"';
+        const result = await list({ group: 'prd' });
+        assert.deepEqual(result.hosts, []);
+        assert.equal(result.note, `No group "prd". Known groups: ${known}.`);
+        // A path-boundary near miss is still unknown, not a subgroup match.
+        assert.equal((await list({ group: 'prod/we' })).note, `No group "prod/we". Known groups: ${known}.`);
+      });
+
+      it('caps the listed group names and says when the vault has none', async () => {
+        const many = Array.from({ length: 25 }, (_, index) => `g${String(index).padStart(2, '0')}`);
+        const result = await handleVaultAgentOp('host.list', { group: 'zzz' }, createDeps({ hosts: [], customGroups: many }));
+        const note = (result as { note?: string }).note ?? '';
+        assert.match(note, /^No group "zzz"\. Known groups \(20 of 25\): "g00", /);
+        assert.equal(note.includes('"g19"'), true);
+        assert.equal(note.includes('"g20"'), false);
+        const empty = await handleVaultAgentOp('host.list', { group: 'zzz' }, createDeps({ hosts: [] }));
+        assert.equal((empty as { note?: string }).note, 'No group "zzz". The vault has no groups.');
+      });
+
+      it('says when a saved group has no hosts', async () => {
+        const result = await list({ group: '/staging/' }, ['staging']);
+        assert.deepEqual(result.hosts, []);
+        assert.equal(result.note, 'Group "staging" exists but has no hosts.');
+        // Saved subgroups make their parents known too.
+        assert.equal((await list({ group: 'qa' }, ['qa/api'])).note, 'Group "qa" exists but has no hosts.');
+      });
+
+      it('adds no note when hosts are found or the query causes the empty result', async () => {
+        assert.equal('note' in (await list({ group: 'prod' })), false);
+        assert.equal('note' in (await list({ group: 'prod', query: 'zzz' })), false);
+        assert.equal('note' in (await list({ query: 'zzz' })), false);
+        assert.equal('note' in (await list({})), false);
+      });
+
+      it('still explains an unknown group when a query is also given', async () => {
+        assert.equal(
+          (await list({ group: 'prd', query: 'root' })).note,
+          'No group "prd". Known groups: "prod", "prod/db", "prod/web", "production-old".',
+        );
+      });
+    });
+
+    it('combines query and group', async () => {
+      // h2 matches via username, h5 via its label; h3/h4 match the query but sit outside the group.
+      assert.deepEqual(await listIds({ group: 'prod', query: 'root' }), ['h2', 'h5']);
+      assert.deepEqual(await listIds({ group: 'prod/db', query: 'root' }), ['h2']);
+    });
+  });
+
+  it('sanitizeHostForAgent omits TOTP secrets', () => {
+    const sanitized = sanitizeHostForAgent({
+      id: 'host-1',
+      label: 'prod',
+      hostname: '10.0.0.1',
+      username: 'root',
+      port: 22,
+      tags: [],
+      os: 'linux',
+      totp: { uri: 'otpauth://totp/Example:alice?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ' },
+    });
+    assert.equal('totp' in sanitized, false);
   });
 
   it('host.open creates a terminal session for a vault host', async () => {
@@ -472,6 +712,24 @@ describe('handleVaultAgentOp vault hosts', () => {
     assert.equal(receivedIsExternalMcpCall, true);
   });
 
+  it('host.open does not bind scope when workspace insertion is refused', async (t) => {
+    const { netcattyBridge } = await import('../services/netcattyBridge');
+    let scopeWrites = 0;
+    t.mock.method(netcattyBridge, 'get', () => ({
+      aiMcpMergeSessions: async () => { scopeWrites += 1; },
+    } as unknown as NetcattyBridge));
+    const host = { id: 'closed-workspace-host', label: 'Local', hostname: 'localhost', protocol: 'local' } as Host;
+    const deps = createDeps({
+      hosts: [host],
+      openHost: () => ({ ok: false, error: 'Workspace closed before insertion.' }),
+    });
+    const result = await handleVaultAgentOp('host.open', {
+      hostId: host.id, workspaceId: 'closed-workspace', chatSessionId: 'chat-1', newTab: true,
+    }, deps);
+    assert.deepEqual(result, { ok: false, error: 'Workspace closed before insertion.' });
+    assert.equal(scopeWrites, 0);
+  });
+
   it('host.open registers saved-host identity immediately but not for a temporary host', async (t) => {
     const { netcattyBridge } = await import('../services/netcattyBridge');
     const merged: Array<{ sessions: Array<{ savedHostId?: string }>; scope: string }> = [];
@@ -494,6 +752,110 @@ describe('handleVaultAgentOp vault hosts', () => {
       { savedHostId: undefined, scope: '__external_mcp__' },
       { savedHostId: undefined, scope: '__external_mcp__' },
     ]);
+  });
+
+  it('host.open reuses an existing session for the same host instead of opening a new tab', async (t) => {
+    const { netcattyBridge } = await import('../services/netcattyBridge');
+    const merged: Array<{ sessions: Array<{ sessionId: string; connected?: boolean }>; scope: string }> = [];
+    t.mock.method(netcattyBridge, 'get', () => ({
+      aiMcpMergeSessions: async (
+        sessions: Array<{ sessionId: string; connected?: boolean }>,
+        scope: string,
+      ) => {
+        merged.push({ sessions, scope });
+      },
+    } as unknown as NetcattyBridge));
+    const host: Host = {
+      id: 'host-reuse-1',
+      label: 'edge',
+      hostname: 'edge.example.com',
+      username: 'ops',
+      port: 22,
+    };
+    let openHostCalls = 0;
+    const deps = createDeps({
+      hosts: [host],
+      openHost: (hostToOpen: Host) => {
+        openHostCalls += 1;
+        return { ok: true, sessionId: `session-${hostToOpen.id}`, host: hostToOpen };
+      },
+      findExistingSessionForHost: (hostId: string) => hostId === host.id
+        ? { sessionId: 'session-existing-1', connected: false }
+        : undefined,
+    });
+
+    const result = await handleVaultAgentOp(
+      'host.open',
+      { hostId: host.id, chatSessionId: '__external_mcp__' },
+      deps,
+    );
+
+    assert.equal(result.ok, true);
+    assert.equal((result as { sessionId?: string }).sessionId, 'session-existing-1');
+    assert.equal((result as { reused?: boolean }).reused, true);
+    assert.equal((result as { status?: string }).status, 'reconnecting');
+    assert.equal(openHostCalls, 0, 'must not open a duplicate tab');
+    // The reused session is re-registered in the MCP scope with its live
+    // reconnecting state so terminal_execute can target it immediately.
+    assert.deepEqual(merged.map(({ sessions, scope }) => ({ scope, connected: sessions[0]?.connected })), [
+      { scope: '__external_mcp__', connected: false },
+    ]);
+  });
+
+  it('host.open reuse reports a connected session as connected', async () => {
+    const host: Host = { id: 'host-reuse-2', label: 'edge', hostname: 'edge.example.com' };
+    let openHostCalls = 0;
+    const deps = createDeps({
+      hosts: [host],
+      openHost: (hostToOpen: Host) => {
+        openHostCalls += 1;
+        return { ok: true, sessionId: `session-${hostToOpen.id}`, host: hostToOpen };
+      },
+      findExistingSessionForHost: (hostId: string) => hostId === host.id
+        ? { sessionId: 'session-existing-2', connected: true }
+        : undefined,
+    });
+
+    const result = await handleVaultAgentOp('host.open', { hostId: host.id }, deps);
+
+    assert.equal(result.ok, true);
+    assert.equal((result as { sessionId?: string }).sessionId, 'session-existing-2');
+    assert.equal((result as { status?: string }).status, 'connected');
+    assert.equal((result as { connected?: boolean }).connected, true);
+    assert.equal(openHostCalls, 0);
+  });
+
+  it('host.open newTab forces a fresh session even when one exists', async () => {
+    const host: Host = { id: 'host-reuse-3', label: 'edge', hostname: 'edge.example.com' };
+    const deps = createDeps({
+      hosts: [host],
+      findExistingSessionForHost: () => ({ sessionId: 'session-existing-3', connected: true }),
+    });
+
+    const result = await handleVaultAgentOp(
+      'host.open',
+      { hostId: host.id, newTab: 'true' },
+      deps,
+    );
+
+    assert.equal(result.ok, true);
+    assert.equal((result as { sessionId?: string }).sessionId, 'session-host-reuse-3');
+    assert.equal((result as { status?: string }).status, 'connecting');
+  });
+
+  it('host.open still opens a new tab when no session exists for the host', async () => {
+    const host: Host = { id: 'host-reuse-4', label: 'edge', hostname: 'edge.example.com' };
+    const deps = createDeps({
+      hosts: [host],
+      findExistingSessionForHost: () => undefined,
+    });
+
+    const result = await handleVaultAgentOp('host.open', { hostId: host.id }, deps);
+
+    assert.equal(result.ok, true);
+    assert.equal((result as { sessionId?: string }).sessionId, 'session-host-reuse-4');
+    assert.equal((result as { reused?: boolean }).reused, undefined);
+    assert.equal((result as { status?: string }).status, 'connecting');
   });
 
   it('host.open does not treat a missing chatSessionId as an external MCP call', async () => {

@@ -1,6 +1,6 @@
 import type { ModelMessage } from 'ai';
 import type { ChatMessage, AIPermissionMode } from '../types';
-import { isStepHandleNoticeMessage } from './agentEventAdapter';
+import { sliceHead } from '../textBoundaries';
 import {
   DEFAULT_CONTEXT_WINDOW_TOKENS,
   DEFAULT_PROTECT_RECENT_MESSAGES,
@@ -8,7 +8,10 @@ import {
   keepRecentContextMessages,
   prepareContextCompaction,
 } from '../contextCompaction';
-import { compressMessagesForRequestTooLargeRetry } from '../requestPayloadCompression';
+import {
+  compressMessagesForRequestTooLargeRetry,
+  type CompressMessagesForRequestTooLargeRetryOptions,
+} from '../requestPayloadCompression';
 import {
   computeCompactionThreshold,
   computeTotalInputTokens,
@@ -16,16 +19,14 @@ import {
   shouldCompactByBudget,
 } from './contextBudget';
 import { estimateModelMessagesTokensWithKind } from './tokenEstimator';
-import { pruneStaleToolContext } from './staleContextPruner';
+import { pruneStaleToolContext, SYNTHETIC_REMOTE_SCREEN_MARKER } from './staleContextPruner';
 import type { PrepareStepContextInput } from './turnDrivers/types';
 import type {
   AgentEventListener,
   CompactionTrace,
   ContextPrepareResult,
   ContextPrepareTrigger,
-  ExternalBridgeHistoryMessage,
 } from './types';
-import { buildExternalBridgeContextMessages } from './externalBridgeContext';
 import { repairToolMessageIntegrity } from './toolMessageIntegrity';
 import { pruneFirstModelMessage } from './compactionPruner';
 
@@ -39,6 +40,7 @@ export interface PrepareTurnContextInput {
   protectRecentMessages?: number;
   force?: boolean;
   compressForRequestTooLargeRetry?: boolean;
+  maxToolResultChars?: number;
   summarize?: (messagesToSummarize: ModelMessage[]) => Promise<string>;
   onEvent?: AgentEventListener;
   sessionId?: string;
@@ -97,11 +99,14 @@ function emitCompactionStart(
   });
 }
 
-function applyTypedMessageCompression(messages: ModelMessage[]): {
+function applyTypedMessageCompression(
+  messages: ModelMessage[],
+  options?: CompressMessagesForRequestTooLargeRetryOptions,
+): {
   messages: ModelMessage[];
   didAdjust: boolean;
 } {
-  const compressed = compressMessagesForRequestTooLargeRetry(messages);
+  const compressed = compressMessagesForRequestTooLargeRetry(messages, options);
   return { messages: compressed.messages, didAdjust: compressed.didAdjust };
 }
 
@@ -201,6 +206,7 @@ export async function prepareTurnContext(
   });
   const stale = pruneStaleToolContext(integrity.messages, {
     underBudgetPressure,
+    chatSessionId: input.chatSessionId,
   });
   let working = stale.messages;
   let didAdjust = integrity.didAdjust || stale.didAdjust;
@@ -226,7 +232,12 @@ export async function prepareTurnContext(
     did413Fallback = typed.didAdjust;
     didAdjust = didAdjust || typed.didAdjust;
   } else {
-    const typed = applyTypedMessageCompression(working);
+    // Routine pre-turn pass: keep the user's attachment parts. Only the explicit
+    // 413 retry above may trade them for text placeholders.
+    const typed = applyTypedMessageCompression(working, {
+      preserveAttachments: true,
+      maxToolResultChars: input.maxToolResultChars,
+    });
     if (typed.didAdjust) {
       working = typed.messages;
       didTypedCompression = true;
@@ -265,7 +276,9 @@ export async function prepareTurnContext(
   }
 
   const reinjection = buildReinjectionMessages(input.reinjection);
-  if (reinjection.length > 0 && didAdjust) {
+  // Routine output cleanup does not discard the conversation or its goals.
+  // Reinserting the latest goal at the front would invalidate every turn.
+  if (reinjection.length > 0 && didAdjust && (underBudgetPressure || didLlmSummarize)) {
     const reinjectionTokens = estimateModelMessagesTokensWithKind({
       messages: reinjection,
       providerId: input.providerId,
@@ -308,20 +321,32 @@ export async function prepareTurnContext(
   return { messages: working, didAdjust: false };
 }
 
-export function buildExternalBridgeContext(
-  messages: ChatMessage[],
-): ExternalBridgeHistoryMessage[] {
-  return buildExternalBridgeContextMessages(messages);
-}
-
 export function extractLatestUserGoal(messages: ModelMessage[] | ChatMessage[]): string | undefined {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const message = messages[i];
     if (message.role !== 'user') continue;
-    const content = typeof message.content === 'string'
-      ? message.content.trim()
-      : '';
-    if (content && !content.startsWith('[Netcatty session context')) return content.slice(0, 500);
+    let content = '';
+    if (typeof message.content === 'string') {
+      content = message.content.trim();
+    } else if (Array.isArray(message.content)) {
+      content = (message.content as unknown[])
+        .filter((part): part is { type: 'text'; text: string } => (
+          typeof part === 'object'
+          && part !== null
+          && (part as { type?: unknown }).type === 'text'
+          && typeof (part as { text?: unknown }).text === 'string'
+        ))
+        .map((part) => part.text.trim())
+        .filter(Boolean)
+        .join('\n');
+    }
+    if (
+      content
+      && !content.startsWith('[Netcatty session context')
+      && !content.startsWith(SYNTHETIC_REMOTE_SCREEN_MARKER)
+    ) {
+      return sliceHead(content, 500);
+    }
   }
   return undefined;
 }
@@ -408,27 +433,18 @@ export async function prepareStepContext(
   });
   const stale = pruneStaleToolContext(integrity.messages, {
     underBudgetPressure,
+    chatSessionId: input.chatSessionId,
   });
   let working = stale.messages;
 
-  const typed = compressMessagesForRequestTooLargeRetry(working);
+  // Step-level typed compression runs before every model call, so it must keep
+  // multimodal parts: the user's image would otherwise never reach the model.
+  const maxToolResultChars = input.toolOutputMaxChars ?? input.runtimeContext?.toolOutputMaxChars;
+  const typed = compressMessagesForRequestTooLargeRetry(working, {
+    preserveAttachments: true,
+    maxToolResultChars,
+  });
   working = typed.messages;
-
-  const pendingHandles = input.toolOutputStore?.listPendingHandles(input.chatSessionId ?? input.sessionId) ?? [];
-  let didHandleNotice = false;
-  if (pendingHandles.length > 0 && input.stepNumber > 0) {
-    working = working.filter((message) => {
-      if (message.role !== 'user') return true;
-      const content = typeof message.content === 'string' ? message.content : '';
-      return !isStepHandleNoticeMessage(content);
-    });
-    const notice: ModelMessage = {
-      role: 'user',
-      content: `[step ${input.stepNumber}] Tool output handles available: ${pendingHandles.map(h => h.id).join(', ')}`,
-    };
-    working = [notice, ...working];
-    didHandleNotice = true;
-  }
 
   const budgetGuard = applyStepBudgetGuard(working, {
     contextWindow,
@@ -438,36 +454,42 @@ export async function prepareStepContext(
     protectRecentMessages: protectRecent,
   });
   working = budgetGuard.messages;
-  if (didHandleNotice && pendingHandles.length > 0) {
-    const hasHandleNotice = working.some(
-      (message) => message.role === 'user' && isStepHandleNoticeMessage(message.content),
-    );
-    if (!hasHandleNotice) {
-      working = [{
-        role: 'user',
-        content: `[step ${input.stepNumber}] Tool output handles available: ${pendingHandles.map(h => h.id).join(', ')}`,
-      }, ...working];
-    }
-  }
-  if (didHandleNotice) {
-    const notices = working.filter(
-      message => message.role === 'user' && isStepHandleNoticeMessage(message.content),
-    );
-    const body = working.filter(
-      message => !(message.role === 'user' && isStepHandleNoticeMessage(message.content)),
-    );
+  const pendingHandles = input.stepNumber > 0
+    ? input.toolOutputStore?.listPendingHandles(input.chatSessionId ?? input.sessionId) ?? []
+    : [];
+  const unannouncedHandles = () => {
+    // Bounded tool results already carry their read handles. Announce only
+    // handles whose result was pruned, so normal history needs no transient
+    // user message that would disappear when the next turn is rebuilt.
+    const visibleContent = working.map(message => typeof message.content === 'string'
+      ? message.content : JSON.stringify(message.content));
+    return pendingHandles.filter(handle => !visibleContent.some(content => content.includes(handle.id)));
+  };
+  let didHandleNotice = false;
+  if (unannouncedHandles().length > 0) {
+    // Reserve the complete list: the guard may remove an older announcement.
+    // New notices belong at the tail; replacing a step-numbered prefix would
+    // invalidate the entire cached conversation on every model call.
     const noticeTokens = estimateModelMessagesTokensWithKind({
-      messages: notices,
+      messages: [{ role: 'user', content: `[Tool output handles available: ${pendingHandles.map(h => h.id).join(', ')}]` }],
       providerId: input.providerId,
     }).tokens;
-    const finalGuard = applyStepBudgetGuard(body, {
+    const finalGuard = applyStepBudgetGuard(working, {
       contextWindow,
       reservedTokens: (input.reservedTokens ?? 0) + noticeTokens,
       maxOutputTokens,
       providerId: input.providerId,
       protectRecentMessages: protectRecent,
     });
-    working = [...notices, ...finalGuard.messages];
+    working = finalGuard.messages;
+    const handles = unannouncedHandles();
+    if (handles.length > 0) {
+      working = [...working, {
+        role: 'user',
+        content: `[Tool output handles available: ${handles.map(h => h.id).join(', ')}]`,
+      }];
+      didHandleNotice = true;
+    }
     budgetGuard.didAdjust = budgetGuard.didAdjust || finalGuard.didAdjust;
   }
   const didBudgetAdjust = integrity.didAdjust || stale.didAdjust || typed.didAdjust || budgetGuard.didAdjust;

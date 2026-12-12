@@ -95,7 +95,7 @@ export type TerminalBackendApi = {
     error?: string;
   }>;
   onChainProgress: (
-    cb: (sessionId: string, hop: number, total: number, label: string, status: string, error?: string) => void,
+    cb: (sessionId: string, hop: number, total: number, label: string, status: string, error?: string, address?: string) => void,
   ) => (() => void) | undefined;
   onConnectionReuseFallback?: (
     cb: (sessionId: string, sourceSessionId?: string) => void,
@@ -126,6 +126,8 @@ type ChainProgressState = {
   currentHop: number;
   totalHops: number;
   currentHostLabel: string;
+  /** host:port of the hop being connected; absent from older progress events. */
+  currentHostAddress?: string;
   connectionPhase: string;
 } | null;
 
@@ -245,7 +247,7 @@ export type TerminalSessionStartersContext = {
   onSessionAttached?: (sessionId: string) => void;
   onRestoreCwdIntentConsumed?: (cwd: string) => void;
   onSessionExit?: (sessionId: string, evt: TerminalSessionExitEvent) => void;
-  onTerminalDataCapture?: (sessionId: string, data: string) => void;
+  onTerminalDataCapture?: (sessionId: string, data: string) => void | Promise<void>;
   onTerminalLogData?: (data: string) => void;
   onProgrammaticCommandLogRewrite?: (rewrite: ProgrammaticCommandLogRewrite) => void;
   onTerminalOutput?: (chunk: string, meta?: TerminalSessionDataMeta) => void;

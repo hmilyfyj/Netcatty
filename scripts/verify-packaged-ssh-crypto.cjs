@@ -42,11 +42,14 @@ if (!process.versions.electron) {
       `${name} resolved outside the packaged app`);
   }
   const backend = r('ssh2/lib/protocol/crypto.js');
+  const constants = r('ssh2/lib/protocol/constants.js');
+  const chacha = r('ssh2/lib/protocol/crypto/chacha20.js');
   await backend.init;
   const algorithms = r('./electron/bridges/sshAlgorithms.cjs');
   const ciphers = ['aes128-gcm@openssh.com', 'aes256-gcm@openssh.com',
     'aes128-ctr', 'aes192-ctr', 'aes256-ctr', 'chacha20-poly1305@openssh.com'];
-  assert.equal(backend.CHACHA20_SUPPORTED, true);
+  assert.equal(typeof chacha.chacha20, 'function');
+  assert.ok(constants.DEFAULT_CIPHER.includes('chacha20-poly1305@openssh.com'));
   for (const build of [algorithms.buildAlgorithms, algorithms.buildSftpAlgorithms]) {
     assert.deepEqual(build(false).cipher, ciphers);
     assert.ok(build(true).cipher.includes(ciphers.at(-1)));

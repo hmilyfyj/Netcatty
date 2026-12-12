@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { netcattyBridge } from '../../infrastructure/services/netcattyBridge';
 
 export interface DiskInfo {
+  diskReadSpeed?: number | null; // Mounted block-device I/O, bytes/sec
+  diskWriteSpeed?: number | null;
   capacityKey?: string;       // Filesystem or shared-pool identity for deduplication
   filesystemType?: string;    // Filesystem type reported by df (for network/FUSE filtering)
   mountPoint: string;
@@ -24,6 +26,14 @@ export interface ProcessInfo {
   command: string;
 }
 
+export interface GpuDeviceStats {
+  index: number;
+  name: string;
+  utilization: number | null; // percent, null when nvidia-smi reports N/A
+  memoryUsed: number | null;  // MiB
+  memoryTotal: number | null; // MiB
+}
+
 export interface ServerStats {
   hostname?: string;            // Remote hostname
   osName?: string;              // Remote operating system name
@@ -37,6 +47,7 @@ export interface ServerStats {
   gpuName: string | null;       // First GPU name (tooltip)
   gpuMemUsed: number | null;    // Summed VRAM used in MB
   gpuMemTotal: number | null;   // Summed VRAM total in MB
+  gpus: GpuDeviceStats[];       // Per-GPU utilization and VRAM
   memTotal: number | null;      // Total memory in MB
   memUsed: number | null;       // Used memory in MB (excluding buffers/cache)
   memFree: number | null;       // Free memory in MB
@@ -45,6 +56,8 @@ export interface ServerStats {
   swapTotal: number | null;     // Total swap in MB
   swapUsed: number | null;      // Used swap in MB
   topProcesses: ProcessInfo[];  // Top 10 processes by memory
+  diskReadSpeed?: number | null; // Aggregate Linux hardware-backed block I/O, bytes/sec
+  diskWriteSpeed?: number | null;
   diskPercent: number | null;   // Disk usage percentage for root partition
   diskUsed: number | null;      // Disk used in GB
   diskTotal: number | null;     // Total disk in GB
@@ -86,6 +99,7 @@ interface SharedServerStatsSession {
   clients: Map<number, ServerStatsClient>;
   intervalRef: ReturnType<typeof setInterval> | null;
   initialTimerRef: ReturnType<typeof setTimeout> | null;
+  retryTimerRef: ReturnType<typeof setTimeout> | null;
   connectedAt: number;
   hasFetched: boolean;
   fetchGeneration: number;
@@ -100,6 +114,41 @@ interface SharedServerStatsSession {
 const CONSECUTIVE_FAILURE_LIMIT = 3;
 const serverStatsSessions = new Map<string, SharedServerStatsSession>();
 let nextClientId = 1;
+let attachedVisibilityDocument: Document | null = null;
+
+function isServerStatsDocumentHidden(): boolean {
+  if (typeof document === 'undefined') return false;
+  if (typeof document.visibilityState === 'string') {
+    return document.visibilityState === 'hidden';
+  }
+  return document.hidden === true;
+}
+
+function handleServerStatsVisibilityChange(): void {
+  for (const session of serverStatsSessions.values()) {
+    reconcileSharedServerStatsSession(session);
+  }
+}
+
+function ensureServerStatsVisibilityListener(): void {
+  if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') {
+    return;
+  }
+  if (attachedVisibilityDocument === document) return;
+  if (attachedVisibilityDocument && typeof attachedVisibilityDocument.removeEventListener === 'function') {
+    attachedVisibilityDocument.removeEventListener('visibilitychange', handleServerStatsVisibilityChange);
+  }
+  document.addEventListener('visibilitychange', handleServerStatsVisibilityChange);
+  attachedVisibilityDocument = document;
+}
+
+function maybeDetachServerStatsVisibilityListener(): void {
+  if (serverStatsSessions.size > 0 || !attachedVisibilityDocument) return;
+  if (typeof attachedVisibilityDocument.removeEventListener === 'function') {
+    attachedVisibilityDocument.removeEventListener('visibilitychange', handleServerStatsVisibilityChange);
+  }
+  attachedVisibilityDocument = null;
+}
 
 function createEmptyServerStats(): ServerStats {
   return {
@@ -115,6 +164,7 @@ function createEmptyServerStats(): ServerStats {
     gpuName: null,
     gpuMemUsed: null,
     gpuMemTotal: null,
+    gpus: [],
     memTotal: null,
     memUsed: null,
     memFree: null,
@@ -154,6 +204,7 @@ function getSharedServerStatsSession(sessionId: string): SharedServerStatsSessio
     clients: new Map(),
     intervalRef: null,
     initialTimerRef: null,
+    retryTimerRef: null,
     connectedAt: 0,
     hasFetched: false,
     fetchGeneration: 0,
@@ -180,6 +231,10 @@ function updateServerStatsState(session: SharedServerStatsSession, patch: Partia
 }
 
 function clearServerStatsTimers(session: SharedServerStatsSession): void {
+  if (session.retryTimerRef) {
+    clearTimeout(session.retryTimerRef);
+    session.retryTimerRef = null;
+  }
   if (session.initialTimerRef) {
     clearTimeout(session.initialTimerRef);
     session.initialTimerRef = null;
@@ -212,6 +267,7 @@ function normalizeServerStats(stats: Partial<ServerStats>): ServerStats {
     gpuName: stats.gpuName ?? null,
     gpuMemUsed: stats.gpuMemUsed ?? null,
     gpuMemTotal: stats.gpuMemTotal ?? null,
+    gpus: Array.isArray(stats.gpus) ? stats.gpus : [],
     memTotal: stats.memTotal ?? null,
     memUsed: stats.memUsed ?? null,
     memFree: stats.memFree ?? null,
@@ -223,6 +279,8 @@ function normalizeServerStats(stats: Partial<ServerStats>): ServerStats {
     diskPercent: stats.diskPercent ?? null,
     diskUsed: stats.diskUsed ?? null,
     diskTotal: stats.diskTotal ?? null,
+    diskReadSpeed: stats.diskReadSpeed ?? null,
+    diskWriteSpeed: stats.diskWriteSpeed ?? null,
     disks: stats.disks || [],
     netRxSpeed: stats.netRxSpeed || 0,
     netTxSpeed: stats.netTxSpeed || 0,
@@ -236,10 +294,17 @@ function markServerStatsFailure(session: SharedServerStatsSession, message: stri
   session.consecutiveFailures += 1;
   updateServerStatsState(session, { error: message });
   if (session.consecutiveFailures >= CONSECUTIVE_FAILURE_LIMIT) {
-    // Stop polling this session. This covers network devices that advertise
-    // OpenSSH but do not support the POSIX stats shell command.
+    // Back off unsupported or temporarily unavailable probes, then recover
+    // automatically. Three transient failures must not disable the panel for
+    // the entire lifetime of an otherwise healthy terminal session.
     session.givenUp = true;
     clearServerStatsTimers(session);
+    session.retryTimerRef = setTimeout(() => {
+      session.retryTimerRef = null;
+      session.givenUp = false;
+      session.consecutiveFailures = 0;
+      reconcileSharedServerStatsSession(session);
+    }, 30_000);
   }
 }
 
@@ -251,11 +316,16 @@ async function fetchSharedServerStats(session: SharedServerStatsSession, force =
   }
   if (session.givenUp && !force) return;
   if (getActiveServerStatsClients(session).length === 0) return;
+  if (!force && isServerStatsDocumentHidden()) return;
 
   const bridge = netcattyBridge.get();
   if (!bridge?.getServerStats) return;
 
   if (force) {
+    if (session.retryTimerRef) {
+      clearTimeout(session.retryTimerRef);
+      session.retryTimerRef = null;
+    }
     session.givenUp = false;
     session.consecutiveFailures = 0;
   }
@@ -314,11 +384,16 @@ async function fetchSharedServerStats(session: SharedServerStatsSession, force =
 function reconcileSharedServerStatsSession(session: SharedServerStatsSession): void {
   const activeClients = getActiveServerStatsClients(session);
 
-  if (activeClients.length === 0) {
-    // Pause polling only. Keep the last successful stats so remounting Overview
-    // (or re-enabling a terminal stats strip) can paint immediately instead of
-    // flashing "No system overview data yet." Still clear give-up / failure so a
-    // later resume can auto-retry (old reset wiped stats + flags together).
+  if (activeClients.length === 0 || isServerStatsDocumentHidden()) {
+    // Pause polling only. Keep the last successful stats so remounting Overview,
+    // re-enabling a terminal stats strip, or returning from a hidden window
+    // can paint immediately instead of flashing "No system overview data yet."
+    // Still clear give-up / failure so a later resume can auto-retry (old reset
+    // wiped stats + flags together). Invalidate a request before pausing: a late
+    // reply must not publish data or re-arm failure/retry timers after pause.
+    if (session.pollingActive || session.inflight || session.givenUp) {
+      session.fetchGeneration += 1;
+    }
     clearServerStatsTimers(session);
     session.givenUp = false;
     session.consecutiveFailures = 0;
@@ -359,6 +434,7 @@ function maybeDisposeSharedServerStatsSession(session: SharedServerStatsSession)
   clearServerStatsTimers(session);
   session.fetchGeneration += 1;
   serverStatsSessions.delete(session.sessionId);
+  maybeDetachServerStatsVisibilityListener();
 }
 
 export function useServerStats({
@@ -381,6 +457,7 @@ export function useServerStats({
     const clientId = clientIdRef.current;
     if (clientId === null) return;
 
+    ensureServerStatsVisibilityListener();
     const listener: ServerStatsListener = (nextState) => {
       setState(nextState);
     };

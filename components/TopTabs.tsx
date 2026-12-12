@@ -1,10 +1,11 @@
-import { Folder, FolderLock, Lock, Menu, MoreHorizontal, Plus, Settings, Sparkles } from 'lucide-react';
-import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { fromEditorTabId, isEditorTabId, toEditorTabId, useActiveTabId } from '../application/state/activeTabStore';
+import { Folder, FolderLock, Lock, Menu, Plus, Settings, Sparkles } from 'lucide-react';
+import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { activeTabStore, fromEditorTabId, isEditorTabId, toEditorTabId } from '../application/state/activeTabStore';
+import { applySessionPresentation } from '../application/state/sessionPresentationStore';
 import { topTabsSessionsEqual } from '../domain/topTabsSessionsEqual';
 import { isHostTreeWorkTabSurface } from '../application/app/workTabSurface';
 import { buildTabShortcutNumberById } from '../application/app/tabShortcutTargets';
-import { useShortcutModifierHeld } from '../application/state/useShortcutModifierHeld';
+import { useTrackShortcutModifierHeld } from '../application/state/useShortcutModifierHeld';
 import type { EditorTabChrome } from '../application/state/editorTabStore';
 import { collectSessionIds } from '../domain/workspace';
 import {
@@ -15,6 +16,7 @@ import type { DynamicTabTitleMode, KeyBinding, TerminalTabDoubleClickBehavior } 
 
 import { getTopTabInsertionTarget, getWorkspaceSessionDragId, hasWorkspaceSessionDrag } from '../application/state/terminalDragData';
 import {
+  useTerminalHostTreeLayoutTransitionAnimated,
   useTerminalHostTreeLayoutWidth,
   useTerminalHostTreeOpen,
   useToggleTerminalHostTree,
@@ -24,6 +26,7 @@ import { useWindowControls } from '../application/state/useWindowControls';
 import { useSettingsChromeStore } from '../application/state/settingsChromeStore';
 import { useI18n } from '../application/i18n/I18nProvider';
 import { Host, TerminalGroup, TerminalSession, Workspace } from '../types';
+import { isTabDragReorderStarted } from '../lib/tabInteractions';
 import { cn } from '../lib/utils';
 import { Button } from './ui/button';
 import { ContextMenuItem, ContextMenuSeparator } from './ui/context-menu';
@@ -33,6 +36,8 @@ import { GlobalSftpTransferCenter } from './GlobalSftpTransferCenter';
 import { TopTabsQuickControls } from './TopTabsQuickControls';
 import {
   ActiveTabAutoScroller,
+  formatSessionTopTabLabel,
+  resolveWorkspaceTopTabLabel,
   EditorTopTab,
   GroupTopTab,
   LogViewTopTab,
@@ -44,11 +49,15 @@ import {
   WorkspaceTopTab,
 } from './top-tabs/TopTabItems';
 import type { PluginViewTab } from '../application/state/pluginViewTabStore';
-import { TERMINAL_HOST_TREE_ANIMATION_MS } from '../application/state/terminalHostTreeAnimation';
+import {
+  TERMINAL_HOST_TREE_ANIMATION_MS,
+  TERMINAL_HOST_TREE_WIDTH_TRANSITION,
+} from '../application/state/terminalHostTreeAnimation';
 import {
   scheduleAfterInstantThemeSwitch,
   scheduleChromeLayoutAnimation,
 } from '../application/state/useActiveChromeTheme';
+import { TopTabOverflowMenu, type OverflowTab } from './top-tabs/TopTabOverflowMenu';
 import { useTopTabLifecycleAnimations } from './top-tabs/useTopTabLifecycleAnimations';
 
 // Helper styles for Electron drag regions (use type assertion to include non-standard WebkitAppRegion)
@@ -56,9 +65,28 @@ const dragRegionStyle = { WebkitAppRegion: 'drag' } as React.CSSProperties;
 const dragRegionNoSelect = { WebkitAppRegion: 'drag', userSelect: 'none' } as React.CSSProperties;
 const noDragRegionStyle = { WebkitAppRegion: 'no-drag' } as React.CSSProperties;
 const emptyTabStyle: React.CSSProperties = {};
+// Hoisted so the memoized root tabs see a stable icon element every render.
+const VAULT_TAB_ICON = <FolderLock size={14} />;
+const SFTP_TAB_ICON = <Folder size={14} />;
+type WorkspaceTabSessions = { ids: string[]; sessions: TerminalSession[] };
+const EMPTY_WORKSPACE_TAB_SESSIONS: WorkspaceTabSessions = { ids: [], sessions: [] };
 
 export function computeHostTreeTabGutter(hostTreeLayoutWidth: number, toggleRight: number): number {
   return Math.max(0, hostTreeLayoutWidth - toggleRight);
+}
+
+export function getHostTreeTabGutterStyle(
+  hostTreeTabGutter: number,
+  hostTreeGutterExiting: boolean,
+  hostTreeLayoutAnimated: boolean,
+): React.CSSProperties {
+  if (hostTreeGutterExiting) {
+    return { width: hostTreeTabGutter };
+  }
+  return {
+    width: hostTreeTabGutter,
+    transition: hostTreeLayoutAnimated ? TERMINAL_HOST_TREE_WIDTH_TRANSITION : 'none',
+  };
 }
 
 export function shouldShowHostTreeToggle({
@@ -84,6 +112,34 @@ export function shouldShowHostTreeToggle({
     sessionIds,
     workspaceIds,
   });
+}
+
+export function useShowHostTreeToggle({
+  enabled,
+  logViewIds,
+  orderedTabs,
+  sessionIds,
+  workspaceIds,
+}: {
+  enabled: boolean;
+  logViewIds?: ReadonlySet<string>;
+  orderedTabs: readonly string[];
+  sessionIds: ReadonlySet<string>;
+  workspaceIds: ReadonlySet<string>;
+}): boolean {
+  const getSnapshot = useCallback(
+    () =>
+      shouldShowHostTreeToggle({
+        enabled,
+        activeTabId: activeTabStore.getActiveTabId(),
+        logViewIds,
+        orderedTabs,
+        sessionIds,
+        workspaceIds,
+      }),
+    [enabled, logViewIds, orderedTabs, sessionIds, workspaceIds],
+  );
+  return useSyncExternalStore(activeTabStore.subscribe, getSnapshot, getSnapshot);
 }
 
 export function shouldKeepHostTreeToggleSurface({
@@ -143,6 +199,8 @@ interface TopTabsProps {
   onCopySession: (sessionId: string) => void;
   onDuplicateSession?: (sessionId: string) => void;
   onCopySessionToNewWindow: (sessionId: string) => void;
+  onConvertSessionToWorkspace?: (sessionId: string) => void;
+  onMoveSessionToNewWindow?: (sessionId: string) => void;
   onEditHost?: (host: Host) => void;
   onRenameWorkspace: (workspaceId: string) => void;
   onCopyWorkspace: (workspaceId: string) => void;
@@ -168,6 +226,7 @@ interface TopTabsProps {
     tabInsertionTarget?: { tabId: string; position: 'before' | 'after'; additionalTabIds?: readonly string[] },
   ) => void;
   onAppendHostToWorkspace?: (workspaceId: string, hostId: string) => void;
+  onRequestAddToWorkspace?: (workspaceId: string) => void;
   showSftpTab: boolean;
   showHostTreeSidebar: boolean;
   switchTabKeyBinding: Pick<KeyBinding, 'mac' | 'pc'> | null;
@@ -177,6 +236,8 @@ interface TopTabsProps {
   pluginViewTabs: readonly PluginViewTab[];
   onClosePluginViewTab: (tabId: string) => void;
   onRequestCloseEditorTab: (editorTabId: string) => void;
+  onPopOutEditorTab?: (editorTabId: string) => void;
+  onFocusEditorWindowTab?: (editorTabId: string) => void;
   hostById: Map<string, Host>;
 }
 
@@ -199,6 +260,8 @@ const TopTabsInner: React.FC<TopTabsProps> = ({
   onCopySession,
   onDuplicateSession,
   onCopySessionToNewWindow,
+  onMoveSessionToNewWindow,
+  onConvertSessionToWorkspace,
   onEditHost,
   onRenameWorkspace,
   onCopyWorkspace,
@@ -221,6 +284,7 @@ const TopTabsInner: React.FC<TopTabsProps> = ({
   onReorderTabs,
   onRemoveSessionFromWorkspace,
   onAppendHostToWorkspace,
+  onRequestAddToWorkspace,
   showSftpTab,
   showHostTreeSidebar,
   switchTabKeyBinding,
@@ -230,6 +294,8 @@ const TopTabsInner: React.FC<TopTabsProps> = ({
   pluginViewTabs,
   onClosePluginViewTab,
   onRequestCloseEditorTab,
+  onPopOutEditorTab,
+  onFocusEditorWindowTab,
   hostById,
 }) => {
   const { t } = useI18n();
@@ -237,6 +303,7 @@ const TopTabsInner: React.FC<TopTabsProps> = ({
   const {
     hotkeyScheme,
     showTabNumberBadges,
+    removeTopTabsDragArea,
     shellOnlyTabNumberShortcuts,
   } = useSettingsChromeStore();
   const switchTabKey = hotkeyScheme === 'mac'
@@ -244,22 +311,23 @@ const TopTabsInner: React.FC<TopTabsProps> = ({
     : hotkeyScheme === 'pc'
       ? switchTabKeyBinding?.pc ?? null
       : null;
-  const shortcutModifierHeld = useShortcutModifierHeld(switchTabKey, hotkeyScheme);
+  // Badges only appear while the switch modifier is held. The held flag is a
+  // small store read by each tab's TabIconSlot, so pressing Ctrl/⌘ does not
+  // re-render the tab bar; the numbers themselves only change with the tabs.
+  useTrackShortcutModifierHeld(showTabNumberBadges ? switchTabKey : null, hotkeyScheme);
   const tabShortcutNumbers = useMemo(() => {
-    // Keep the tab bar quiet until the modifier for the active shortcut scheme
-    // is held, while retaining the existing setting as the master toggle.
-    if (!showTabNumberBadges || hotkeyScheme === 'disabled' || !shortcutModifierHeld) return null;
+    if (!showTabNumberBadges || hotkeyScheme === 'disabled') return null;
     return buildTabShortcutNumberById({
       showSftpTab,
       shellOnlyTabNumberShortcuts,
       orderedTabs,
       editorTabIds: editorTabs.map((tab) => toEditorTabId(tab.id)),
     });
-  }, [hotkeyScheme, showTabNumberBadges, showSftpTab, shellOnlyTabNumberShortcuts, shortcutModifierHeld, orderedTabs, editorTabs]);
+  }, [hotkeyScheme, showTabNumberBadges, showSftpTab, shellOnlyTabNumberShortcuts, orderedTabs, editorTabs]);
   const isHostTreeOpen = useTerminalHostTreeOpen();
   const hostTreeLayoutWidth = useTerminalHostTreeLayoutWidth();
+  const hostTreeLayoutAnimated = useTerminalHostTreeLayoutTransitionAnimated();
   const toggleHostTree = useToggleTerminalHostTree();
-  const activeTabId = useActiveTabId();
   // Presentation (dynamic title / coding-CLI icon) is applied per-tab inside
   // SessionTopTab via usePresentedSession — do not remap the whole bar on
   // every sibling title tick.
@@ -381,14 +449,17 @@ const TopTabsInner: React.FC<TopTabsProps> = ({
     return counts;
   }, [sessions]);
 
+  const orphanSessionIds = useMemo(() => new Set(orphanSessionMap.keys()), [orphanSessionMap]);
+  const workspaceIds = useMemo(() => new Set(workspaceMap.keys()), [workspaceMap]);
+  const logViewIds = useMemo(() => new Set(logViewMap.keys()), [logViewMap]);
+
   const activeWorkTabCount = orderedTabs.length;
-  const showHostTreeToggle = shouldShowHostTreeToggle({
+  const showHostTreeToggle = useShowHostTreeToggle({
     enabled: showHostTreeSidebar,
-    activeTabId,
-    logViewIds: new Set(logViewMap.keys()),
+    logViewIds,
     orderedTabs,
-    sessionIds: new Set(orphanSessionMap.keys()),
-    workspaceIds: new Set(workspaceMap.keys()),
+    sessionIds: orphanSessionIds,
+    workspaceIds,
   });
   const hasHostTreeToggleSurface = shouldKeepHostTreeToggleSurface({
     enabled: showHostTreeSidebar,
@@ -522,15 +593,41 @@ const TopTabsInner: React.FC<TopTabsProps> = ({
     isHostTreeOpen,
   ]);
 
+  // Per-workspace session lists, rebuilt only when workspaces/sessions change
+  // (not on every tab switch, drag frame or modifier change) so the memoized
+  // WorkspaceTopTab keeps its props.
+  const workspaceTabSessions = useMemo(() => {
+    const sessionById = new Map(sessions.map((session) => [session.id, session]));
+    return new Map(workspaces.map((workspace): [string, WorkspaceTabSessions] => {
+      const ids = collectSessionIds(workspace.root);
+      // Detach-menu labels resolve presentation inside WorkspaceTopTab so
+      // dynamic title updates stay live without remapping the whole bar.
+      const workspaceSessions = ids
+        .map((sessionId) => sessionById.get(sessionId))
+        .filter((session): session is TerminalSession => Boolean(session));
+      return [workspace.id, { ids, sessions: workspaceSessions }];
+    }));
+  }, [sessions, workspaces]);
+  const handleDetachSessionFromWorkspace = useCallback(
+    (_workspaceId: string, sessionId: string) => onRemoveSessionFromWorkspace(sessionId),
+    [onRemoveSessionFromWorkspace],
+  );
+
   const handleTabDragStart = useCallback((e: React.DragEvent, tabId: string) => {
-    e.dataTransfer.effectAllowed = 'move';
-    e.dataTransfer.setData('tab-reorder-id', tabId);
-    // Also set session-id for backward compatibility with workspace split functionality
-    // Only orphan sessions can be dragged to create workspaces
-    const isOrphanSession = orphanSessionMap.has(tabId);
-    if (isOrphanSession) {
-      e.dataTransfer.setData('session-id', tabId);
+    // Payload must be written on the original dragstart. A slow reorder calls
+    // this again from `drag`, when DataTransfer is already read-only.
+    try {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('tab-reorder-id', tabId);
+      // Also set session-id for backward compatibility with workspace split functionality
+      // Only orphan sessions can be dragged to create workspaces
+      if (orphanSessionMap.has(tabId)) {
+        e.dataTransfer.setData('session-id', tabId);
+      }
+    } catch (error) {
+      if (!(error instanceof DOMException)) throw error;
     }
+    if (!isTabDragReorderStarted()) return;
     draggedTabIdRef.current = tabId;
     // Use setTimeout to allow the drag image to be captured before we change styles
     setTimeout(() => {
@@ -774,6 +871,45 @@ const TopTabsInner: React.FC<TopTabsProps> = ({
     }).filter(Boolean);
   }, [orderedTabs, editorTabMap, pluginViewTabMap, groups, orphanSessionMap, workspaceMap, logViewMap, workspacePaneCounts]);
 
+  const getOverflowTabs = (): OverflowTab[] => {
+    const tabs: OverflowTab[] = [{ id: 'vault', label: 'Vaults' }];
+    if (showSftpTab) tabs.push({ id: 'sftp', label: 'SFTP' });
+    for (const item of orderedTabItems) {
+      if (!item) continue;
+      const { id } = item;
+      switch (item.type) {
+        case 'group':
+          tabs.push({ id, label: item.group.title });
+          break;
+        case 'session':
+          tabs.push({ id, label: formatSessionTopTabLabel(applySessionPresentation(item.session), dynamicTabTitleMode) });
+          break;
+        case 'workspace':
+          tabs.push({ id, label: resolveWorkspaceTopTabLabel(item.workspace, workspaceTabSessions.get(id)?.sessions ?? [], dynamicTabTitleMode) });
+          break;
+        case 'editor': {
+          const editor = item.editorTab;
+          tabs.push({
+            id,
+            label: (editorTabFileNameCounts.get(editor.fileName) ?? 0) > 1 ? editor.remotePath : editor.fileName,
+            activate: editor.placement === 'window' ? () => onFocusEditorWindowTab?.(editor.id) : undefined,
+          });
+          break;
+        }
+        case 'pluginView':
+          tabs.push({ id, label: item.pluginViewTab.title });
+          break;
+        case 'logView': {
+          const { protocol, hostname } = item.logView.log;
+          const host = protocol === 'local' || hostname === 'localhost' ? t('tabs.logLocal') : hostname;
+          tabs.push({ id, label: `${t('tabs.logPrefix')} ${host}` });
+          break;
+        }
+      }
+    }
+    return tabs;
+  };
+
   // Bulk-close menu items shared by session and workspace context menus.
   // Anchor is the tab the user right-clicked on (matches VSCode/JetBrains UX).
   const renderBulkCloseItems = useCallback((anchorId: string) => {
@@ -839,6 +975,8 @@ const TopTabsInner: React.FC<TopTabsProps> = ({
             host={host}
             suffix={suffix}
             onRequestCloseEditorTab={onRequestCloseEditorTab}
+            onPopOutEditorTab={onPopOutEditorTab}
+            onFocusEditorWindowTab={onFocusEditorWindowTab}
             isBeingDragged={isBeingDragged}
             isDraggingForReorder={isDraggingForReorder}
             shiftStyle={shiftStyle}
@@ -940,6 +1078,8 @@ const TopTabsInner: React.FC<TopTabsProps> = ({
             onCopySession={onCopySession}
             onDuplicateSession={onDuplicateSession}
             onCopySessionToNewWindow={onCopySessionToNewWindow}
+            onMoveSessionToNewWindow={onMoveSessionToNewWindow}
+            onConvertSessionToWorkspace={onConvertSessionToWorkspace}
             onEditHost={onEditHost}
             renderBulkCloseItems={renderBulkCloseItems}
             dynamicTabTitleMode={dynamicTabTitleMode}
@@ -958,20 +1098,16 @@ const TopTabsInner: React.FC<TopTabsProps> = ({
         const shiftStyle = tabShiftStyles[workspace.id] || emptyTabStyle;
         const showDropIndicatorBefore = dropIndicator?.tabId === workspace.id && dropIndicator.position === 'before';
         const showDropIndicatorAfter = dropIndicator?.tabId === workspace.id && dropIndicator.position === 'after';
-        const workspaceSessionIds = collectSessionIds(workspace.root);
-        // Detach-menu labels resolve presentation inside WorkspaceTopTab so
-        // dynamic title updates stay live without remapping the whole bar.
-        const workspaceSessions = workspaceSessionIds
-          .map((sessionId) => sessions.find((s) => s.id === sessionId))
-          .filter((s): s is TerminalSession => Boolean(s));
+        const workspaceSessionLists = workspaceTabSessions.get(workspace.id) ?? EMPTY_WORKSPACE_TAB_SESSIONS;
 
         return (
           <WorkspaceTopTab
+            tabDoubleClickBehavior={tabDoubleClickBehavior}
             key={workspace.id}
             workspace={workspace}
             paneCount={paneCount}
-            workspaceSessionIds={workspaceSessionIds}
-            workspaceSessions={workspaceSessions}
+            workspaceSessionIds={workspaceSessionLists.ids}
+            workspaceSessions={workspaceSessionLists.sessions}
             dynamicTabTitleMode={dynamicTabTitleMode}
             isBeingDragged={isBeingDragged}
             isDraggingForReorder={isDraggingForReorder}
@@ -986,8 +1122,9 @@ const TopTabsInner: React.FC<TopTabsProps> = ({
             onTabDrop={handleTabDrop}
             onRenameWorkspace={onRenameWorkspace}
             onCopyWorkspace={onCopyWorkspace}
+            onRequestAddToWorkspace={onRequestAddToWorkspace}
             onCloseWorkspace={onCloseWorkspace}
-            onDetachSessionFromWorkspace={(_workspaceId, sessionId) => onRemoveSessionFromWorkspace(sessionId)}
+            onDetachSessionFromWorkspace={handleDetachSessionFromWorkspace}
             renderBulkCloseItems={renderBulkCloseItems}
             t={t}
             tabAnimationClass={getTabAnimationClass(workspace.id)}
@@ -1042,6 +1179,7 @@ const TopTabsInner: React.FC<TopTabsProps> = ({
     <div
       data-top-tabs-root
       data-section="top-tabs"
+      data-remove-top-tabs-drag-area={removeTopTabsDragArea ? 'true' : undefined}
       className="relative w-full bg-secondary app-drag"
       style={{
         ...dragRegionNoSelect,
@@ -1054,9 +1192,11 @@ const TopTabsInner: React.FC<TopTabsProps> = ({
         tabsContainerRef={tabsContainerRef}
         updateScrollState={updateScrollState}
       />
-      {/* Always-on drag stripe so the window can be moved even when tabs fill the bar */}
-      <div className="absolute inset-x-0 top-0 h-1 app-drag pointer-events-auto z-10" style={dragRegionStyle} aria-hidden />
+      {!removeTopTabsDragArea && (
+        <div className="absolute inset-x-0 top-0 h-1 app-drag pointer-events-auto z-10" style={dragRegionStyle} aria-hidden />
+      )}
       <div
+        data-section="top-tabs-toolbar-row"
         className="h-9 flex items-end gap-0 app-drag overflow-visible"
         style={{
           ...dragRegionStyle,
@@ -1069,7 +1209,7 @@ const TopTabsInner: React.FC<TopTabsProps> = ({
           <RootTopTab
             tabId="vault"
             label="Vaults"
-            icon={<FolderLock size={14} />}
+            icon={VAULT_TAB_ICON}
             className="rounded"
             compact={rootTabsCompact}
             shortcutNumber={tabShortcutNumbers?.get('vault')}
@@ -1078,7 +1218,7 @@ const TopTabsInner: React.FC<TopTabsProps> = ({
             <RootTopTab
               tabId="sftp"
               label="SFTP"
-              icon={<Folder size={14} />}
+              icon={SFTP_TAB_ICON}
               className="rounded-t-md"
               compact={rootTabsCompact}
               shortcutNumber={tabShortcutNumbers?.get('sftp')}
@@ -1148,25 +1288,23 @@ const TopTabsInner: React.FC<TopTabsProps> = ({
                 'top-tab-host-tree-gutter flex-shrink-0',
                 hostTreeGutterExiting && 'top-tab-host-tree-gutter-exit',
               )}
-              style={{ width: hostTreeTabGutter }}
+              style={getHostTreeTabGutterStyle(
+                hostTreeTabGutter,
+                hostTreeGutterExiting,
+                hostTreeLayoutAnimated,
+              )}
               aria-hidden
             />
           )}
 
           <div className="relative min-w-0 flex-1 flex app-drag" style={dragRegionStyle}>
-            {/* Left fade mask */}
-            {canScrollLeft && (
-              <div
-                className="absolute left-0 top-0 bottom-0 w-8 pointer-events-none z-10"
-                style={{ background: 'linear-gradient(to right, var(--top-tabs-bg, hsl(var(--secondary))), transparent)' }}
-              />
-            )}
-
             {/* Scrollable container */}
             <div
               ref={tabsContainerRef}
-              className="flex items-end gap-0 overflow-x-auto scrollbar-none app-drag max-w-full"
-              style={{ scrollbarWidth: 'none', msOverflowStyle: 'none' }}
+              data-fade-left={canScrollLeft || undefined}
+              data-fade-right={canScrollRight || undefined}
+              className="top-tab-scroll-viewport min-w-0 flex items-end gap-0 overflow-x-auto scrollbar-none app-no-drag max-w-full"
+              style={{ scrollbarWidth: 'none', msOverflowStyle: 'none', ...noDragRegionStyle }}
               onClick={handleScrollableTabClick}
               onDragOver={(e) => {
                 if (hasWorkspaceSessionDrag(e.dataTransfer)) {
@@ -1195,17 +1333,10 @@ const TopTabsInner: React.FC<TopTabsProps> = ({
                   <TooltipContent>{t('topTabs.openQuickSwitcher')}</TooltipContent>
                 </Tooltip>
               )}
-              {/* Draggable spacer - fixed width handle at the end */}
-              <div className="min-w-[20px] h-7 app-drag flex-shrink-0" style={dragRegionStyle} />
             </div>
-
-            {/* Right fade mask */}
-            {canScrollRight && (
-              <div
-                className="absolute right-0 top-0 bottom-0 w-8 pointer-events-none z-10"
-                style={{ background: 'linear-gradient(to left, var(--top-tabs-bg, hsl(var(--secondary))), transparent)' }}
-              />
-            )}
+            {/* Keep unused space and the drag handle outside the scroll viewport's exclusion. */}
+            <div className="flex-1 app-drag" style={dragRegionStyle} />
+            <div className="min-w-[20px] h-7 app-drag flex-shrink-0 self-end" style={dragRegionStyle} />
           </div>
 
         </div>
@@ -1213,20 +1344,7 @@ const TopTabsInner: React.FC<TopTabsProps> = ({
         {/* More tabs button - only when overflowing */}
         {hasOverflow && (
           <div className="contents" data-section="top-tabs-toolbar-actions">
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="h-7 w-7 flex-shrink-0 app-no-drag self-end rounded-none"
-                  style={{ color: 'var(--top-tabs-muted, hsl(var(--muted-foreground)))' }}
-                  onClick={onOpenQuickSwitcher}
-                >
-                  <MoreHorizontal size={14} />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>{t('topTabs.moreTabs')}</TooltipContent>
-            </Tooltip>
+            <TopTabOverflowMenu getTabs={getOverflowTabs} onOpenQuickSwitcher={onOpenQuickSwitcher} />
           </div>
         )}
 
@@ -1244,7 +1362,7 @@ const TopTabsInner: React.FC<TopTabsProps> = ({
                 size="icon"
                 className="h-7 w-7 shrink-0 app-no-drag top-tab-utility-btn"
                 style={{ color: 'var(--top-tabs-muted, hsl(var(--muted-foreground)))' }}
-                onClick={() => window.dispatchEvent(new CustomEvent('netcatty:toggle-ai-panel'))}
+                onClick={() => window.dispatchEvent(new CustomEvent('netcatty:toggle-ai-panel', { cancelable: true }))}
               >
                 <Sparkles size={16} />
               </Button>
@@ -1328,6 +1446,8 @@ export const topTabsAreEqual = (prev: TopTabsProps, next: TopTabsProps): boolean
     // Editor open/close/fileName chrome only (presence list). Dirty dots use store.
     prev.editorTabs === next.editorTabs &&
     prev.onRequestCloseEditorTab === next.onRequestCloseEditorTab &&
+    prev.onPopOutEditorTab === next.onPopOutEditorTab &&
+    prev.onFocusEditorWindowTab === next.onFocusEditorWindowTab &&
     prev.pluginViewTabs === next.pluginViewTabs &&
     prev.onClosePluginViewTab === next.onClosePluginViewTab &&
     prev.draggingSessionId === next.draggingSessionId &&
@@ -1335,8 +1455,11 @@ export const topTabsAreEqual = (prev: TopTabsProps, next: TopTabsProps): boolean
     prev.onCopySession === next.onCopySession &&
     prev.onDuplicateSession === next.onDuplicateSession &&
     prev.onCopySessionToNewWindow === next.onCopySessionToNewWindow &&
+    prev.onConvertSessionToWorkspace === next.onConvertSessionToWorkspace &&
+    prev.onMoveSessionToNewWindow === next.onMoveSessionToNewWindow &&
     prev.onEditHost === next.onEditHost &&
     prev.onAppendHostToWorkspace === next.onAppendHostToWorkspace &&
+    prev.onRequestAddToWorkspace === next.onRequestAddToWorkspace &&
     prev.onCopyWorkspace === next.onCopyWorkspace &&
     prev.onOpenSettings === next.onOpenSettings &&
     prev.onLockApp === next.onLockApp &&

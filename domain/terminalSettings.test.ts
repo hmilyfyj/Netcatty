@@ -3,6 +3,23 @@ import assert from "node:assert/strict";
 
 import { normalizeTerminalSettings } from "./models";
 
+test("SSH reconnect interval upgrades old settings to five seconds and preserves custom intervals", () => {
+  assert.equal(normalizeTerminalSettings().sshAutoReconnectInterval, 5);
+  for (const seconds of [5, 30, 300, 3600]) {
+    const restored = JSON.parse(JSON.stringify({ sshAutoReconnectInterval: seconds }));
+    assert.equal(normalizeTerminalSettings(restored).sshAutoReconnectInterval, seconds);
+  }
+});
+
+test("SSH reconnect interval clamps finite values and rejects corrupt persisted values", () => {
+  for (const [input, expected] of [[0, 5], [-10, 5], [7200, 3600], [30.4, 30], [30.7, 31]]) {
+    assert.equal(normalizeTerminalSettings({ sshAutoReconnectInterval: input }).sshAutoReconnectInterval, expected);
+  }
+  for (const input of [undefined, null, NaN, Infinity, '300', {}, true]) {
+    assert.equal(normalizeTerminalSettings({ sshAutoReconnectInterval: input as never }).sshAutoReconnectInterval, 5);
+  }
+});
+
 test("normalizeTerminalSettings disables cursor line highlight by default", () => {
   assert.equal(normalizeTerminalSettings().highlightCursorLine, false);
 });
@@ -89,11 +106,36 @@ test("normalizeTerminalSettings falls back for unsupported autocomplete history 
   );
 });
 
+test("normalizeTerminalSettings defaults autocompleteShowSnippets to true", () => {
+  assert.equal(normalizeTerminalSettings().autocompleteShowSnippets, true);
+  assert.equal(normalizeTerminalSettings({}).autocompleteShowSnippets, true);
+});
+
+test("normalizeTerminalSettings preserves explicit autocompleteShowSnippets values", () => {
+  assert.equal(
+    normalizeTerminalSettings({ autocompleteShowSnippets: false }).autocompleteShowSnippets,
+    false,
+  );
+  assert.equal(
+    normalizeTerminalSettings({ autocompleteShowSnippets: true }).autocompleteShowSnippets,
+    true,
+  );
+});
+
+test("normalizeTerminalSettings normalizes missing or non-boolean autocompleteShowSnippets to true", () => {
+  for (const invalid of [undefined, null, "false", 0, {}]) {
+    assert.equal(
+      normalizeTerminalSettings({ autocompleteShowSnippets: invalid as never }).autocompleteShowSnippets,
+      true,
+    );
+  }
+});
+
 test("normalizeTerminalSettings enables Shift+Enter newline by default", () => {
   const settings = normalizeTerminalSettings();
 
   assert.equal(settings.shiftEnterNewlineEnabled, true);
-  assert.equal(settings.shiftEnterNewlineText, "\\n");
+  assert.equal(settings.shiftEnterNewlineText, "\\e\\r");
 });
 
 test("normalizeTerminalSettings disables Kitty keyboard protocol by default", () => {
@@ -111,10 +153,21 @@ test("normalizeTerminalSettings preserves Shift+Enter text", () => {
   );
 });
 
+test("normalizeTerminalSettings keeps an explicit legacy Shift+Enter newline", () => {
+  assert.equal(
+    normalizeTerminalSettings({ shiftEnterNewlineText: "\\n" }).shiftEnterNewlineText,
+    "\\n",
+  );
+  assert.equal(
+    normalizeTerminalSettings({ shiftEnterNewlineText: "\n" }).shiftEnterNewlineText,
+    "\n",
+  );
+});
+
 test("normalizeTerminalSettings falls back when Shift+Enter text is not a string", () => {
   assert.equal(
     normalizeTerminalSettings({ shiftEnterNewlineText: null as never }).shiftEnterNewlineText,
-    "\\n",
+    "\\e\\r",
   );
 });
 
@@ -185,16 +238,16 @@ test("normalizeTerminalSettings preserves disabled font ligatures", () => {
   assert.equal(normalizeTerminalSettings({ fontLigatures: false }).fontLigatures, false);
 });
 
-test("normalizeTerminalSettings enables terminal auto-close by default", () => {
-  assert.equal(normalizeTerminalSettings().autoCloseOnExit, true);
+test("normalizeTerminalSettings disables terminal auto-close by default", () => {
+  assert.equal(normalizeTerminalSettings().autoCloseOnExit, false);
 });
 
 test("normalizeTerminalSettings preserves disabled terminal auto-close", () => {
   assert.equal(normalizeTerminalSettings({ autoCloseOnExit: false }).autoCloseOnExit, false);
 });
 
-test("normalizeTerminalSettings disables SSH auto reconnect by default", () => {
-  assert.equal(normalizeTerminalSettings().sshAutoReconnectEnabled, false);
+test("normalizeTerminalSettings enables SSH auto reconnect by default", () => {
+  assert.equal(normalizeTerminalSettings().sshAutoReconnectEnabled, true);
 });
 
 test("normalizeTerminalSettings preserves explicit SSH auto reconnect settings", () => {
@@ -318,6 +371,11 @@ test("normalizeTerminalSettings preserves intentional custom autocompleteMaxSugg
     normalizeTerminalSettings({ autocompleteMaxSuggestions: 20 }).autocompleteMaxSuggestions,
     20,
   );
+});
+
+test("terminal links default to Netcatty and preserve the system browser choice", () => {
+  assert.equal(normalizeTerminalSettings().linkBrowser, 'netcatty');
+  assert.equal(normalizeTerminalSettings({ linkBrowser: 'system' }).linkBrowser, 'system');
 });
 
 test("normalizeTerminalSettings keeps multi-line paste confirmation opt-in", () => {

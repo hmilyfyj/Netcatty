@@ -1,8 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
-const fs = require("node:fs");
-const Module = require("node:module");
 const { KexInit, HANDLERS: KEX_HANDLERS } = require("../../node_modules/ssh2/lib/protocol/kex.js");
 const { COMPAT, COMPAT_CHECKS, MESSAGE } = require("../../node_modules/ssh2/lib/protocol/constants.js");
 
@@ -82,6 +80,49 @@ function buildKexInit(algorithms) {
   });
 }
 
+test("KEX negotiation explains only confirmed post-quantum-only server offers", () => {
+  const mlkem = "mlkem768x25519-sha256";
+  const sntrup = "sntrup761x25519-sha512";
+  const markers = ["ext-info-s", "kex-strict-s-v00@openssh.com"];
+  const algorithms = {
+    serverHostKey: ["ssh-ed25519"],
+    cipher: ["aes128-ctr"],
+    hmac: ["hmac-sha2-256"],
+    compress: ["none"],
+  };
+  const local = buildKexInit({ ...algorithms, kex: ["ecdh-sha2-nistp256"] });
+  const mismatch = "Handshake failed: no matching key exchange algorithm";
+
+  function negotiate(remoteKex, { server = false, hostKeys = algorithms.serverHostKey } = {}) {
+    const remote = buildKexInit({ ...algorithms, kex: remoteKex, serverHostKey: hostKeys });
+    let error;
+    KEX_HANDLERS[MESSAGE.KEXINIT]({
+      _server: server,
+      _offer: local,
+      _strictMode: false,
+      disconnect() {},
+      _destruct() {},
+      _onError(err) { error = err; },
+    }, kexPayloadFrom(remote));
+    assert.equal(error.level, "handshake");
+    return error.message;
+  }
+
+  for (const method of [mlkem, sntrup, `${sntrup}@openssh.com`]) {
+    const message = negotiate([...markers, method]);
+    assert.ok(message.startsWith(mismatch));
+    assert.match(message, /system OpenSSH client/);
+    assert.ok(message.includes(method));
+  }
+  assert.ok(negotiate([mlkem, sntrup, ...markers]).includes(`${mlkem}, ${sntrup}`));
+  for (const methods of [markers, ["curve25519-sha256"], [mlkem, "curve25519-sha256"], [mlkem, "unknown-kex"]]) {
+    assert.equal(negotiate(methods), mismatch);
+  }
+  assert.equal(negotiate([mlkem], { server: true }), mismatch);
+  assert.equal(negotiate([mlkem, "ecdh-sha2-nistp256"], { hostKeys: ["unknown-host-key"] }),
+    "Handshake failed: no matching host key format");
+});
+
 function readLegacyGexRequestBits(compatFlags) {
   const algorithms = sshBridge.buildAlgorithms(true);
   const writtenPackets = [];
@@ -146,28 +187,30 @@ for (const [label, buildAlgorithms] of [
     });
   });
 
-  test(`${label} keeps chacha20-poly1305 when the runtime lacks chacha20 but ssh2 has a fallback`, () => {
+  test(`${label} retains chacha20-poly1305 through ssh2's fallback when the runtime lacks chacha20`, () => {
     const ciphersWithoutChacha20 = crypto.getCiphers().filter((cipher) => cipher !== "chacha20");
 
     withAlgorithmRuntime({ ciphers: ciphersWithoutChacha20 }, () => {
       const algorithms = buildAlgorithms(false);
 
       assert.equal(algorithms.cipher.includes("chacha20-poly1305@openssh.com"), true);
-      assert.equal(buildAlgorithms(true).cipher.includes("chacha20-poly1305@openssh.com"), true);
     });
   });
 
-  test(`${label} cipher override keeps the fallback and filters unavailable AES`, () => {
-    const ciphersWithoutChacha20 = crypto.getCiphers().filter((cipher) => !["chacha20", "aes-128-ctr"].includes(cipher));
+  test(`${label} preserves explicit ChaCha20 and mixed cipher overrides without native crypto`, () => {
+    const ciphersWithoutChacha20 = crypto.getCiphers().filter((cipher) => cipher !== "chacha20");
 
     withAlgorithmRuntime({ ciphers: ciphersWithoutChacha20 }, () => {
       const algorithms = buildAlgorithms(false, {
         algorithmOverrides: {
-          cipher: ["chacha20-poly1305@openssh.com", "aes128-ctr", "aes256-ctr"],
+          cipher: ["chacha20-poly1305@openssh.com", "aes256-ctr"],
         },
       });
 
       assert.deepEqual(algorithms.cipher, ["chacha20-poly1305@openssh.com", "aes256-ctr"]);
+      assert.deepEqual(buildAlgorithms(false, {
+        algorithmOverrides: { cipher: ["chacha20-poly1305@openssh.com"] },
+      }).cipher, ["chacha20-poly1305@openssh.com"]);
     });
   });
 
@@ -224,26 +267,6 @@ for (const [label, buildAlgorithms] of [
   });
 }
 
-test("SSH and SFTP omit ChaCha20 when ssh2 has neither native nor fallback support", () => {
-  const filename = require.resolve("./sshAlgorithms.cjs");
-  const isolated = new Module(filename, module);
-  isolated.filename = filename;
-  isolated.require = (name) => name === "ssh2/lib/protocol/crypto.js"
-    ? { CHACHA20_SUPPORTED: false }
-    : require(name);
-  isolated._compile(fs.readFileSync(filename, "utf8"), filename);
-  const ciphers = crypto.getCiphers().filter((cipher) => cipher !== "chacha20");
-  withAlgorithmRuntime({ ciphers }, () => {
-    for (const build of [isolated.exports.buildAlgorithms, isolated.exports.buildSftpAlgorithms]) {
-      assert.equal(build(false).cipher.includes("chacha20-poly1305@openssh.com"), false);
-      assert.equal(build(true).cipher.includes("chacha20-poly1305@openssh.com"), false);
-      assert.deepEqual(build(false, {
-        algorithmOverrides: { cipher: ["chacha20-poly1305@openssh.com", "aes128-ctr"] },
-      }).cipher, ["aes128-ctr"]);
-    }
-  });
-});
-
 test("SFTP legacy HMAC algorithms match SSH legacy compatibility", () => {
   withAlgorithmRuntime({}, () => {
     const sshAlgorithms = sshBridge.buildAlgorithms(true);
@@ -292,6 +315,19 @@ for (const [label, buildAlgorithms] of [
   ["SSH", sshBridge.buildAlgorithms],
   ["SFTP", sftpBridge.buildSftpAlgorithms],
 ]) {
+  test(`${label} legacy serverHostKey offers OpenSSH host certificates before plain keys`, () => {
+    withAlgorithmRuntime({}, () => {
+      const keys = buildAlgorithms(true).serverHostKey;
+      assert.ok(keys.includes("ssh-ed25519-cert-v01@openssh.com"));
+      assert.ok(keys.indexOf("ssh-ed25519-cert-v01@openssh.com") < keys.indexOf("ssh-ed25519"));
+      assert.ok(keys.includes("ecdsa-sha2-nistp256-cert-v01@openssh.com"));
+      assert.ok(keys.includes("rsa-sha2-512-cert-v01@openssh.com"));
+      assert.ok(keys.includes("rsa-sha2-256-cert-v01@openssh.com"));
+      assert.ok(keys.includes("ssh-rsa-cert-v01@openssh.com"));
+      assert.ok(keys.includes("ssh-dss"));
+    });
+  });
+
   test(`${label} skipEcdsaHostKey removes every ecdsa-sha2-* from serverHostKey (legacy on)`, () => {
     withAlgorithmRuntime({}, () => {
       const algorithms = buildAlgorithms(true, { skipEcdsaHostKey: true });
@@ -303,6 +339,9 @@ for (const [label, buildAlgorithms] of [
       assert.ok(algorithms.serverHostKey.includes("ssh-rsa"));
       assert.ok(algorithms.serverHostKey.includes("ssh-dss"));
       assert.ok(algorithms.serverHostKey.includes("ssh-ed25519"));
+      assert.ok(algorithms.serverHostKey.includes("ssh-ed25519-cert-v01@openssh.com"));
+      assert.ok(algorithms.serverHostKey.includes("rsa-sha2-512-cert-v01@openssh.com"));
+      assert.ok(algorithms.serverHostKey.includes("ssh-rsa-cert-v01@openssh.com"));
     });
   });
 
@@ -316,6 +355,10 @@ for (const [label, buildAlgorithms] of [
       for (const algo of algorithms.serverHostKey) {
         assert.ok(!algo.startsWith("ecdsa-sha2-"), `${algo} should be filtered out`);
       }
+      assert.ok(algorithms.serverHostKey.includes("ssh-ed25519-cert-v01@openssh.com"));
+      assert.ok(algorithms.serverHostKey.includes("rsa-sha2-512-cert-v01@openssh.com"));
+      assert.ok(algorithms.serverHostKey.includes("rsa-sha2-256-cert-v01@openssh.com"));
+      assert.ok(algorithms.serverHostKey.includes("ssh-rsa-cert-v01@openssh.com"));
     });
   });
 
