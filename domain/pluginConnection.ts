@@ -156,6 +156,7 @@ export function stripBuiltInConnectionFieldsForPluginHost(host: Host): Host {
     serialConfig: _serialConfig,
     rdpConfig: _rdpConfig,
     vncConfig: _vncConfig,
+    wol: _wol,
     sftpSudo: _sftpSudo,
     legacyAlgorithms: _legacyAlgorithms,
     skipEcdsaHostKey: _skipEcdsaHostKey,
