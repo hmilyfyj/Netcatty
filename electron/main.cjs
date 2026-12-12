@@ -228,6 +228,7 @@ const getAiBridge = createLazyModule("./bridges/aiBridge.cjs");
 const getHttpNetworkProxyBridge = createLazyModule("./bridges/httpNetworkProxyBridge.cjs");
 const getWindowManager = createLazyModule("./bridges/windowManager.cjs");
 const getVaultBackupBridge = createLazyModule("./bridges/vaultBackupBridge.cjs");
+const getSocketDebuggerBridge = createLazyModule("./bridges/socketDebuggerBridge.cjs");
 const {
   DEFAULT_APP_LOCK_SETTINGS,
   canLockFromSettings,
@@ -663,6 +664,7 @@ const registerBridges = createBridgeRegistrar({
   getHttpNetworkProxyBridge,
   getWindowManager,
   getVaultBackupBridge,
+  getSocketDebuggerBridge,
   getAppLockController: () => appLockController,
   isPathInside,
 });
@@ -1830,6 +1832,11 @@ if (!gotLock) {
       getAiBridge().cleanup();
     } catch (err) {
       console.warn("Error during AI bridge cleanup:", err);
+    }
+    try {
+      getSocketDebuggerBridge().cleanup?.();
+    } catch (err) {
+      console.warn("Error during socket debugger cleanup:", err);
     }
   });
 }

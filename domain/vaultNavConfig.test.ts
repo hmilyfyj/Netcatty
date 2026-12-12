@@ -55,6 +55,7 @@ test('normalizeVaultNavConfig handles null, corrupted, duplicate, legacy monitor
     'keys',
     'proxies',
     'port',
+    'socket-debugger',
     'snippets',
     'notes',
     'knownhosts',
@@ -90,7 +91,7 @@ test('cold start keeps saved plugin preferences while loading, and prunes uninst
 test('newly installed plugin appears automatically even when a custom order is saved', () => {
   const saved = normalizeVaultNavConfig(
     {
-      order: ['hosts', 'notes', 'keys', 'proxies', 'port', 'snippets', 'knownhosts', 'logs'],
+      order: ['hosts', 'notes', 'keys', 'proxies', 'port', 'socket-debugger', 'snippets', 'knownhosts', 'logs'],
       hidden: ['logs'],
     },
     [],
@@ -103,6 +104,7 @@ test('newly installed plugin appears automatically even when a custom order is s
     'keys',
     'proxies',
     'port',
+    'socket-debugger',
     'snippets',
     'knownhosts',
     'logs',
@@ -245,4 +247,16 @@ test('reconcileVaultNavConfig retains saved plugin slot while plugin remains ins
   });
   assert.equal(afterUninstall.order.includes(OFFICIAL_DB_PLUGIN), false);
   assert.deepEqual(afterUninstall.hidden, ['logs']);
+});
+
+test('legacy saved VaultNavConfig without socket-debugger appends it visibly without altering existing preferences', () => {
+  const legacySaved = {
+    order: ['hosts', 'keys', 'proxies', 'port', 'snippets', 'notes', 'knownhosts', 'logs'],
+    hidden: ['knownhosts'],
+  };
+  const normalized = normalizeVaultNavConfig(legacySaved);
+  assert.equal(normalized.order.includes('socket-debugger'), true);
+  assert.equal(normalized.hidden.includes('socket-debugger'), false);
+  assert.deepEqual(normalized.hidden, ['knownhosts']);
+  assert.equal(getVisibleVaultNavIds(normalized).includes('socket-debugger'), true);
 });

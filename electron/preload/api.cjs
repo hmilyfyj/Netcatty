@@ -2597,6 +2597,17 @@ function createPreloadApi(ctx) {
     removeBridgeConfig: () => ipcRenderer.invoke("netcatty:external-editor:remove-bridge-config"),
     openRemote: (payload) => ipcRenderer.invoke("netcatty:external-editor:open-remote", payload),
   },
+  socketDebugger: {
+    open: (options) => ipcRenderer.invoke("netcatty:socket:open", options),
+    send: (options) => ipcRenderer.invoke("netcatty:socket:send", options),
+    close: (sessionId) => ipcRenderer.invoke("netcatty:socket:close", { sessionId }),
+    closeAll: () => ipcRenderer.invoke("netcatty:socket:close-all"),
+    onEvent: (cb) => {
+      const handler = (_event, payload) => cb(payload);
+      ipcRenderer.on("netcatty:socket:event", handler);
+      return () => ipcRenderer.removeListener("netcatty:socket:event", handler);
+    },
+  },
   wolSend: (options) => ipcRenderer.invoke("netcatty:wol:send", options),
   wolWaitPort: (options) => ipcRenderer.invoke("netcatty:wol:wait-port", options),
   wolCancelWait: (requestId) => ipcRenderer.invoke("netcatty:wol:cancel-wait", { requestId }),
