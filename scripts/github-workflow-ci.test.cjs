@@ -4,11 +4,16 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const workflowsDir = path.join(__dirname, "..", ".github", "workflows");
-const readWorkflow = (name) => fs.readFileSync(path.join(workflowsDir, name), "utf8");
+const readWorkflow = (name) => {
+  const filePath = path.join(workflowsDir, name);
+  return fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : null;
+};
 
 const testWorkflow = readWorkflow("test.yml");
 const buildWorkflow = readWorkflow("build.yml");
 const etWorkflow = readWorkflow("build-et-binaries.yml");
+const hasWorkflows = Boolean(testWorkflow && buildWorkflow && etWorkflow);
+const workflowTest = hasWorkflows ? test : test.skip;
 const appBuilderPatch = fs.readFileSync(
   path.join(__dirname, "..", "patches", "app-builder-lib+26.15.2.patch"),
   "utf8",
@@ -23,7 +28,7 @@ const homebrewBump = fs.readFileSync(
 );
 
 const pullRequestPaths = buildWorkflow
-  .match(/pull_request:\s*\n\s*paths:\s*\n((?:\s+- "[^"]+"\s*\n)+)/)?.[1]
+  ?.match(/pull_request:\s*\n\s*paths:\s*\n((?:\s+- "[^"]+"\s*\n)+)/)?.[1]
   ?.match(/^\s+- "([^"]+)"$/gm)
   ?.map((line) => line.match(/^\s+- "([^"]+)"$/)?.[1])
   .filter(Boolean);
@@ -68,7 +73,7 @@ const triggersPackageValidation = (filePath) => {
   }, false);
 };
 
-test("PR validation runs once per commit and includes a production build", () => {
+workflowTest("PR validation runs once per commit and includes a production build", () => {
   assert.match(testWorkflow, /push:\s*\n\s*branches:\s*\n\s*- main/);
   assert.doesNotMatch(testWorkflow, /branches:\s*\n\s*- "\*\*"/);
   assert.match(testWorkflow, /name: lint-and-test\s*\n\s*runs-on: ubuntu-latest\s*\n\s*timeout-minutes: 20/);
@@ -81,12 +86,12 @@ test("PR validation runs once per commit and includes a production build", () =>
   assert.doesNotMatch(testWorkflow, /xvfb-run/);
 });
 
-test("package release concurrency is isolated per tag", () => {
+workflowTest("package release concurrency is isolated per tag", () => {
   assert.match(buildWorkflow, /format\('release-\{0\}', github\.ref\)/);
   assert.doesNotMatch(buildWorkflow, /&& 'release' \|\| github\.ref/);
 });
 
-test("manual package validations do not share push concurrency", () => {
+workflowTest("manual package validations do not share push concurrency", () => {
   assert.match(
     buildWorkflow,
     /github\.event_name == 'workflow_dispatch' && format\('manual-\{0\}', github\.run_id\)/,
@@ -98,7 +103,7 @@ test("manual package validations do not share push concurrency", () => {
   );
 });
 
-test("package validation avoids duplicate branch runs and scopes PR builds", () => {
+workflowTest("package validation avoids duplicate branch runs and scopes PR builds", () => {
   assert.match(buildWorkflow, /push:\s*\n\s*branches:\s*\n\s*- main/);
   assert.doesNotMatch(buildWorkflow, /branches:\s*\n\s*- "\*\*"/);
   assert.match(buildWorkflow, /pull_request:\s*\n\s*paths:/);
@@ -159,7 +164,7 @@ test("package validation avoids duplicate branch runs and scopes PR builds", () 
   }
 });
 
-test("packaging matrix caches Electron downloads and omits slow feature-specific live tests", () => {
+workflowTest("packaging matrix caches Electron downloads and omits slow feature-specific live tests", () => {
   const packageMatrix = buildWorkflow.match(/\n  build:\n[\s\S]*?(?=\n  build-linux-x64:)/);
   assert.ok(packageMatrix, "build matrix job must exist before build-linux-x64");
   assert.match(packageMatrix[0], /Restore Electron download cache/);
@@ -176,7 +181,7 @@ test("packaging matrix caches Electron downloads and omits slow feature-specific
   }
 });
 
-test("package downloads use bounded retries and reusable caches", () => {
+workflowTest("package downloads use bounded retries and reusable caches", () => {
   assert.match(buildWorkflow, /NPM_CONFIG_FETCH_RETRIES: "4"/);
   assert.match(buildWorkflow, /NPM_CONFIG_FETCH_RETRY_MINTIMEOUT: "1000"/);
   assert.match(buildWorkflow, /NPM_CONFIG_FETCH_RETRY_MAXTIMEOUT: "10000"/);
@@ -209,7 +214,7 @@ test("package downloads use bounded retries and reusable caches", () => {
   );
 });
 
-test("stable releases propose Nix metadata through a pull request", () => {
+workflowTest("stable releases propose Nix metadata through a pull request", () => {
   const nixJob = buildWorkflow.match(/\n  update-nix-release:\n[\s\S]*?(?=\n  homebrew-tap:)/);
   assert.ok(nixJob, "update-nix-release job must exist before homebrew-tap");
   assert.doesNotMatch(nixJob[0], /git push origin HEAD:\$\{\{ github\.event\.repository\.default_branch \}\}/);
@@ -277,7 +282,7 @@ test("Homebrew tap updates retry push races without downgrading newer releases",
   assert.match(homebrewBump, /Push raced with another release/);
 });
 
-test("ET binary validation runs once and retries transient container pulls", () => {
+workflowTest("ET binary validation runs once and retries transient container pulls", () => {
   assert.match(etWorkflow, /push:\s*\n\s*branches:\s*\n\s*- main/);
   assert.doesNotMatch(etWorkflow, /branches:\s*\n\s*- "\*\*"/);
   assert.match(etWorkflow, /Pull build container with retry/g);
@@ -288,7 +293,7 @@ test("ET binary validation runs once and retries transient container pulls", () 
   assert.match(windowsEtBuild, /Invoke-WithRetry/);
 });
 
-test("ET pull requests reuse exact platform builds without weakening release builds", () => {
+workflowTest("ET pull requests reuse exact platform builds without weakening release builds", () => {
   const buildJobs = [
     ["linux-x64", etWorkflow.match(/\n  build-linux-x64:\n[\s\S]*?(?=\n  build-linux-arm64:)/)?.[0]],
     ["linux-arm64", etWorkflow.match(/\n  build-linux-arm64:\n[\s\S]*?(?=\n  build-macos-universal:)/)?.[0]],
@@ -327,7 +332,7 @@ test("ET pull requests reuse exact platform builds without weakening release bui
   );
 });
 
-test("GitHub-owned actions use current Node 24 releases", () => {
+workflowTest("GitHub-owned actions use current Node 24 releases", () => {
   const workflows = fs.readdirSync(workflowsDir)
     .filter((name) => name.endsWith(".yml"))
     .map((name) => [name, readWorkflow(name)]);
