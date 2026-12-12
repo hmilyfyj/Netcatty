@@ -808,6 +808,11 @@ function createBridgeRegistrar(context) {
     credentialBridge.registerHandlers(ipcMain, electronModule);
     const { registerTotpHandlers } = require("../bridges/totpBridge.cjs");
     registerTotpHandlers(ipcMain, electronModule);
+    const wolBridge = require("../bridges/wolBridge.cjs");
+    wolBridge.registerHandlers(ipcMain);
+    require("../plugins/shutdownCoordinator.cjs").registerPluginShutdown(() => {
+      wolBridge.cancelAllWaits();
+    });
     autoUpdateBridge.init(deps);
     autoUpdateBridge.registerHandlers(ipcMain);
     aiBridge.registerHandlers(ipcMain);

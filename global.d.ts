@@ -9,6 +9,7 @@
 /// <reference path="./types/global/netcatty-bridge-portforward.d.ts" />
 /// <reference path="./types/global/netcatty-bridge-plugin.d.ts" />
 /// <reference path="./types/global/netcatty-bridge-socket.d.ts" />
+/// <reference path="./types/global/netcatty-bridge-wol.d.ts" />
 declare module "*.cjs" {
   const value: Record<string, unknown>;
   export = value;

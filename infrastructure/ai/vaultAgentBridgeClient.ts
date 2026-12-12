@@ -7,6 +7,7 @@ import {
 } from "../remoteDesktop/remoteDesktopSnapshotRegistry";
 import { normalizeTerminalContextRange } from "../../domain/terminalContextRead";
 import { resolveHostOs } from '../../domain/host';
+import { normalizeWolConfig } from '../../domain/wol';
 import { isSavedVaultHost } from '../../domain/ephemeralHosts';
 import { normalizeGroupTargetPath } from '../../domain/hostGroupPathMutations';
 import type { GroupConfig, Host, Identity, KnownHost, ManagedSource, PortForwardingRule, ProxyProfile, Snippet, SSHKey, TerminalSettings, VaultNote } from '../../domain/models';
@@ -140,6 +141,13 @@ export function sanitizeHostForAgent(host: Host): Record<string, unknown> {
       sanitized[key] = safeProxyConfig;
       continue;
     }
+    if (key === 'wol') {
+      const normalizedWol = normalizeWolConfig(host.wol);
+      if (normalizedWol) {
+        sanitized.wol = normalizedWol;
+      }
+      continue;
+    }
     sanitized[key] = value;
   }
   sanitized.os = resolveHostOs(host);
@@ -147,6 +155,7 @@ export function sanitizeHostForAgent(host: Host): Record<string, unknown> {
 }
 
 function summarizeHostForList(host: Host) {
+  const wol = normalizeWolConfig(host.wol);
   return {
     id: host.id,
     label: host.label,
@@ -160,6 +169,7 @@ function summarizeHostForList(host: Host) {
     createdAt: host.createdAt,
     connectScriptIds: host.connectScriptIds,
     loginScriptId: host.loginScriptId,
+    ...(wol ? { wol } : {}),
   };
 }
 

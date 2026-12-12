@@ -2608,6 +2608,9 @@ function createPreloadApi(ctx) {
       return () => ipcRenderer.removeListener("netcatty:socket:event", handler);
     },
   },
+  wolSend: (options) => ipcRenderer.invoke("netcatty:wol:send", options),
+  wolWaitPort: (options) => ipcRenderer.invoke("netcatty:wol:wait-port", options),
+  wolCancelWait: (requestId) => ipcRenderer.invoke("netcatty:wol:cancel-wait", { requestId }),
     };
   }
 }

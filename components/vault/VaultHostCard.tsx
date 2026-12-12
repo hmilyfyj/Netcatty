@@ -14,6 +14,7 @@ import {
   OpenDualPaneSftpMenuItem,
   OpenHostBrowserMenuItem,
   OpenSystemRemoteDesktopMenuItems,
+  WakeOnLanMenuItems,
 } from "../host/HostTreeContextMenus";
 
 export type VaultHostCardSection = "pinned" | "recent" | "grouped" | "main";
@@ -101,6 +102,7 @@ export const VaultHostContextMenu: React.FC<VaultHostContextMenuProps> = ({
       <ContextMenuItem shortcut={enterConnects ? "Enter" : undefined} onClick={() => onConnect(host)}>
         <Plug className="mr-2 h-4 w-4" /> {t("vault.hosts.connect")}
       </ContextMenuItem>
+      <WakeOnLanMenuItems host={host} onConnect={onConnect} />
       <OpenDualPaneSftpMenuItem host={host} />
       <CompanionRemoteDesktopMenuItems
         host={host}

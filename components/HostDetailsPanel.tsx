@@ -3,6 +3,7 @@ import {
   FileText,
   FolderPlus,
   PlugZap,
+  Power,
   Settings2,
   Tag,
 } from "lucide-react";
@@ -97,6 +98,8 @@ import { PluginConnectionSection } from "./PluginConnectionSection";
 import { useHostConnectionTest } from "../application/state/useHostConnectionTest";
 import { HostConnectionTestDialog } from "./host-details/HostConnectionTestDialog";
 import { RemoteDesktopOptionsSection } from "./host-details/RemoteDesktopOptionsSection";
+import { hasWolConfig, isValidMacAddress, normalizeWolConfig } from "../domain/wol";
+import { wakeHost } from "../application/wol/wakeHostAction";
 
 type EditableHostProtocol = "ssh" | "rdp" | "vnc" | "telnet";
 
@@ -138,6 +141,7 @@ interface HostDetailsPanelProps {
   knownHosts?: KnownHost[];
   onAddKnownHost?: (knownHost: KnownHost) => void;
   terminalSettings?: TerminalSettings;
+  onConnect?: (host: Host) => void;
   className?: string;
 }
 
@@ -171,6 +175,7 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
   knownHosts,
   onAddKnownHost,
   terminalSettings,
+  onConnect,
   className,
   resizable,
   persistWidthStorageKey,
@@ -994,6 +999,10 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
       toast.error(t("hostDetails.auth.credentialRequired"));
       return;
     }
+    if (!pluginProtocolActive && form.wol?.mac?.trim() && !isValidMacAddress(form.wol.mac)) {
+      toast.error(t("hostDetails.wol.mac.invalid"));
+      return;
+    }
     const proxySave = pluginProtocolActive
       ? { normalizedProxyConfig: undefined, error: undefined }
       : prepareProxyConfigForSave({
@@ -1067,6 +1076,12 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
     if (flushed?.ok) {
       if (flushed.totp) cleaned.totp = flushed.totp;
       else delete cleaned.totp;
+    }
+    const normalizedWol = pluginProtocolActive ? undefined : normalizeWolConfig(cleaned.wol);
+    if (normalizedWol) {
+      cleaned.wol = normalizedWol;
+    } else {
+      delete cleaned.wol;
     }
     if (pluginProtocolActive) {
       const pluginConnection = sanitizePluginConnection(cleaned.pluginConnection, cleaned.protocol);
@@ -1655,6 +1670,26 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
       }
       actions={
         <>
+          {!pluginProtocolActive && hasWolConfig(form) && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span className="inline-flex">
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="h-8 w-8"
+                    onClick={() => void wakeHost(form, t)}
+                    aria-label={t("vault.hosts.wake")}
+                  >
+                    <Power size={16} className="text-emerald-500" />
+                  </Button>
+                </span>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">
+                {t("vault.hosts.wake")}
+              </TooltipContent>
+            </Tooltip>
+          )}
           {!pluginProtocolActive && form.protocol !== "telnet" && (
             <Tooltip>
               <TooltipTrigger asChild>
@@ -1907,6 +1942,7 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
           displayDirectProxy={displayDirectProxy}
           proxyInherited={proxyInherited}
           clearProxyConfig={clearProxyConfig}
+          onConnect={onConnect}
         />
       </AsidePanelContent>
       <AsidePanelFooter>
