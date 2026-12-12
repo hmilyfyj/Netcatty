@@ -2597,6 +2597,9 @@ function createPreloadApi(ctx) {
     removeBridgeConfig: () => ipcRenderer.invoke("netcatty:external-editor:remove-bridge-config"),
     openRemote: (payload) => ipcRenderer.invoke("netcatty:external-editor:open-remote", payload),
   },
+  wolSend: (options) => ipcRenderer.invoke("netcatty:wol:send", options),
+  wolWaitPort: (options) => ipcRenderer.invoke("netcatty:wol:wait-port", options),
+  wolCancelWait: (requestId) => ipcRenderer.invoke("netcatty:wol:cancel-wait", { requestId }),
     };
   }
 }

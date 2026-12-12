@@ -13,6 +13,7 @@ import {
   stripBuiltInConnectionFieldsForPluginHost,
 } from './pluginConnection.ts';
 import { sanitizeRdpConfig, sanitizeVncConfig } from './remoteDesktop.ts';
+import { normalizeWolConfig } from './wol.ts';
 
 export type HostLabelRenameResult =
   | { ok: true; changed: true; hosts: Host[] }
@@ -463,6 +464,7 @@ export const sanitizeHost = (host: Host, snippets: Snippet[] = []): Host => {
   const pluginConnection = sanitizePluginConnection(host.pluginConnection, host.protocol);
   const rdpConfig = sanitizeRdpConfig(host.rdpConfig);
   const vncConfig = sanitizeVncConfig(host.vncConfig);
+  const wol = normalizeWolConfig(host.wol);
   const connectProtocolBehavior =
     host.connectProtocolBehavior === 'ask' || host.connectProtocolBehavior === 'default'
       ? host.connectProtocolBehavior
@@ -505,5 +507,10 @@ export const sanitizeHost = (host: Host, snippets: Snippet[] = []): Host => {
   };
   delete (sanitized as { singleChannelSsh?: unknown }).singleChannelSsh;
   delete (sanitized as { backedBySavedHost?: boolean }).backedBySavedHost;
+  if (wol) {
+    sanitized.wol = wol;
+  } else {
+    delete sanitized.wol;
+  }
   return stripBuiltInConnectionFieldsForPluginHost(sanitized);
 };

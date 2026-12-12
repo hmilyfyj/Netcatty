@@ -1,8 +1,19 @@
 import { getHostOsSelection, HOST_OS_SELECTIONS, resolveHostOs } from '../domain/host';
 import { applyGroupDefaults } from "../domain/groupConfig";
 import { isRemoteDesktopProtocol } from "../domain/remoteDesktop";
+import {
+  DEFAULT_WOL_BROADCAST_ADDRESS,
+  DEFAULT_WOL_PORT,
+  DEFAULT_WOL_WAIT_TIMEOUT_SECONDS,
+  hasWolConfig,
+  isValidMacAddress,
+  MAX_WOL_WAIT_TIMEOUT_SECONDS,
+  MIN_WOL_WAIT_TIMEOUT_SECONDS,
+  normalizeMacAddress,
+} from "../domain/wol";
+import { wakeAndConnectHost, wakeHost } from "../application/wol/wakeHostAction";
 import React from "react";
-import { AlertTriangle, ChevronDown, Forward, Globe, HeartPulse, KeyRound, Link2, Palette, Plus, Router, ShieldAlert, TerminalSquare, Timer, Wifi, X, Variable } from "lucide-react";
+import { AlertTriangle, ChevronDown, Forward, Globe, HeartPulse, KeyRound, Link2, Palette, Plus, Power, Router, ShieldAlert, TerminalSquare, Timer, Wifi, X, Variable, Zap } from "lucide-react";
 import { customThemeStore } from "../application/state/customThemeStore";
 import { useExternalEditorSettings } from "../application/state/useExternalEditorSettings";
 import { clearHostFontSizeOverride, clearHostThemeOverride } from "../domain/terminalAppearance";
@@ -67,6 +78,7 @@ export const HostDetailsAdvancedSections: React.FC<HostDetailsAdvancedSectionsPr
   displayDirectProxy = Boolean(form.directProxy),
   proxyInherited = false,
   clearProxyConfig,
+  onConnect,
 }) => {
   const { settings: externalEditorSettings } = useExternalEditorSettings();
   const inheritedDeviceType = effectiveGroupDefaults?.deviceType;
@@ -814,6 +826,175 @@ export const HostDetailsAdvancedSections: React.FC<HostDetailsAdvancedSectionsPr
         )}
 
         {/* Proxy Configuration */}
+        {showTabSections && (
+        <HostDetailsSection
+          icon={<Power size={14} className="text-muted-foreground" />}
+          title={t("hostDetails.section.wol")}
+        >
+          {(() => {
+            const rawMac = form.wol?.mac ?? "";
+            const hasMacText = rawMac.trim().length > 0;
+            const macInvalid = hasMacText && !isValidMacAddress(rawMac);
+            const waitForPortEnabled = form.wol?.waitForPort !== false;
+            const wolReady = hasWolConfig(form);
+
+            const updateWolField = (patch: Record<string, unknown>) => {
+              setForm((prev: typeof form) => ({
+                ...prev,
+                wol: {
+                  mac: prev.wol?.mac ?? "",
+                  ...(prev.wol ?? {}),
+                  ...patch,
+                },
+              }));
+            };
+
+            return (
+              <>
+                <HostDetailsSettingRow
+                  label={t("hostDetails.wol.mac")}
+                  hint={t("hostDetails.wol.mac.desc")}
+                >
+                  <Input
+                    className={`h-8 w-44 font-mono text-xs ${macInvalid ? "border-destructive focus-visible:ring-destructive" : ""}`}
+                    placeholder={t("hostDetails.wol.mac.placeholder")}
+                    aria-label={t("hostDetails.wol.mac")}
+                    aria-invalid={macInvalid}
+                    value={rawMac}
+                    onChange={(e) => {
+                      const nextMac = e.target.value;
+                      if (!nextMac.trim()) {
+                        update("wol", undefined);
+                        return;
+                      }
+                      updateWolField({ mac: nextMac });
+                    }}
+                    onBlur={() => {
+                      const normalized = normalizeMacAddress(rawMac);
+                      if (normalized && normalized !== rawMac) {
+                        updateWolField({ mac: normalized });
+                      }
+                    }}
+                  />
+                </HostDetailsSettingRow>
+                {macInvalid && (
+                  <p className="text-xs text-destructive break-words">
+                    {t("hostDetails.wol.mac.invalid")}
+                  </p>
+                )}
+                {hasMacText && (
+                  <div className="space-y-2 pt-1">
+                    <HostDetailsSettingRow
+                      label={t("hostDetails.wol.broadcastAddress")}
+                      hint={t("hostDetails.wol.broadcastAddress.desc")}
+                    >
+                      <Input
+                        className="h-8 w-44 font-mono text-xs"
+                        placeholder={DEFAULT_WOL_BROADCAST_ADDRESS}
+                        aria-label={t("hostDetails.wol.broadcastAddress")}
+                        value={form.wol?.broadcastAddress ?? ""}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          updateWolField({ broadcastAddress: v === "" ? undefined : v });
+                        }}
+                      />
+                    </HostDetailsSettingRow>
+                    <HostDetailsSettingRow
+                      label={t("hostDetails.wol.port")}
+                      hint={t("hostDetails.wol.port.desc")}
+                    >
+                      <Input
+                        type="number"
+                        min={1}
+                        max={65535}
+                        className="h-8 w-24 text-xs"
+                        placeholder={String(DEFAULT_WOL_PORT)}
+                        aria-label={t("hostDetails.wol.port")}
+                        value={form.wol?.port ?? ""}
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          if (raw === "") {
+                            updateWolField({ port: undefined });
+                            return;
+                          }
+                          const parsed = Number.parseInt(raw, 10);
+                          if (!Number.isFinite(parsed) || parsed < 1 || parsed > 65535) return;
+                          updateWolField({ port: parsed });
+                        }}
+                      />
+                    </HostDetailsSettingRow>
+                    <ToggleRow
+                      label={t("hostDetails.wol.waitForPort")}
+                      hint={t("hostDetails.wol.waitForPort.desc")}
+                      enabled={waitForPortEnabled}
+                      onToggle={() => updateWolField({ waitForPort: !waitForPortEnabled })}
+                    />
+                    {waitForPortEnabled && (
+                      <HostDetailsSettingRow
+                        label={t("hostDetails.wol.waitTimeout")}
+                        hint={t("hostDetails.wol.waitTimeout.desc")}
+                      >
+                        <Input
+                          type="number"
+                          min={MIN_WOL_WAIT_TIMEOUT_SECONDS}
+                          max={MAX_WOL_WAIT_TIMEOUT_SECONDS}
+                          className="h-8 w-24 text-xs"
+                          placeholder={String(DEFAULT_WOL_WAIT_TIMEOUT_SECONDS)}
+                          aria-label={t("hostDetails.wol.waitTimeout")}
+                          value={form.wol?.waitTimeoutSeconds ?? DEFAULT_WOL_WAIT_TIMEOUT_SECONDS}
+                          onChange={(e) => {
+                            const raw = e.target.value.trim();
+                            if (raw === "") {
+                              updateWolField({ waitTimeoutSeconds: undefined });
+                              return;
+                            }
+                            const parsed = Number.parseInt(raw, 10);
+                            if (
+                              !Number.isFinite(parsed) ||
+                              parsed < MIN_WOL_WAIT_TIMEOUT_SECONDS ||
+                              parsed > MAX_WOL_WAIT_TIMEOUT_SECONDS
+                            ) {
+                              return;
+                            }
+                            updateWolField({ waitTimeoutSeconds: parsed });
+                          }}
+                        />
+                      </HostDetailsSettingRow>
+                    )}
+                    {wolReady && (
+                      <div className="flex items-center gap-2 pt-1">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="h-8 flex-1 text-xs"
+                          onClick={() => void wakeHost(form, t)}
+                        >
+                          <Power size={13} className="mr-1.5 text-emerald-500" />
+                          {t("vault.hosts.wake")}
+                        </Button>
+                        {onConnect && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="h-8 flex-1 text-xs"
+                            onClick={() => void wakeAndConnectHost(form, onConnect, t)}
+                          >
+                            <Zap size={13} className="mr-1.5 text-amber-500" />
+                            {t("vault.hosts.wakeAndConnect")}
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            );
+          })()}
+        </HostDetailsSection>
+        )}
+
         {showTabSections && (
         <HostDetailsSection
           icon={<Globe size={14} className="text-muted-foreground" />}

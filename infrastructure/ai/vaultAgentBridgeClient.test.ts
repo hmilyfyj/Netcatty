@@ -644,6 +644,46 @@ describe('handleVaultAgentOp vault hosts', () => {
     assert.equal('totp' in sanitized, false);
   });
 
+  it('exposes normalized wol config on host.get and host.list summaries', async () => {
+    const wolHost: Host = {
+      id: 'host-wol-1',
+      label: 'workstation',
+      hostname: '192.168.1.50',
+      username: 'fengit',
+      port: 22,
+      tags: ['lan'],
+      os: 'linux',
+      wol: {
+        mac: 'aa-bb-cc-dd-ee-ff',
+        broadcastAddress: '192.168.1.255',
+        port: 9,
+        waitForPort: true,
+        waitTimeoutSeconds: 90,
+      },
+    };
+    const deps = createDeps({ hosts: [wolHost] });
+    const listResult = await handleVaultAgentOp('host.list', {}, deps);
+    assert.equal(listResult.ok, true);
+    const listed = (listResult as { hosts: Array<{ id: string; wol?: unknown }> }).hosts;
+    assert.deepEqual(listed[0]?.wol, {
+      mac: 'AA:BB:CC:DD:EE:FF',
+      broadcastAddress: '192.168.1.255',
+      port: 9,
+      waitForPort: true,
+      waitTimeoutSeconds: 90,
+    });
+
+    const getResult = await handleVaultAgentOp('host.get', { hostId: 'host-wol-1' }, deps);
+    assert.equal(getResult.ok, true);
+    assert.deepEqual((getResult as { host: { wol?: unknown } }).host.wol, {
+      mac: 'AA:BB:CC:DD:EE:FF',
+      broadcastAddress: '192.168.1.255',
+      port: 9,
+      waitForPort: true,
+      waitTimeoutSeconds: 90,
+    });
+  });
+
   it('host.open creates a terminal session for a vault host', async () => {
     const host: Host = {
       id: 'host-open-1',

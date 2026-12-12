@@ -1,4 +1,4 @@
-import { Copy, FileSymlink, Files, Folder, FolderOpen, Globe2, Monitor, Pencil, Plus, Server, Settings2, Shield } from 'lucide-react';
+import { Copy, FileSymlink, Files, Folder, FolderOpen, Globe2, Monitor, Pencil, Plus, Power, Server, Settings2, Shield, Zap } from 'lucide-react';
 import React from 'react';
 import {
   RdpProtocolIcon,
@@ -22,6 +22,8 @@ import {
   type RemoteDesktopProtocol,
 } from '../../domain/remoteDesktop';
 import { canOpenDualPaneSftp } from '../../domain/sftpDualPaneOpen';
+import { hasWolConfig } from '../../domain/wol';
+import { wakeAndConnectHost, wakeHost } from '../../application/wol/wakeHostAction';
 import type { Host } from '../../types';
 import { ContextMenuContent, ContextMenuItem, ContextMenuShortcut } from '../ui/context-menu';
 import { collectOwnedPluginMenus, comparePluginMenus, usePluginContributions } from '../../application/state/usePluginContributions';
@@ -122,6 +124,26 @@ export const OpenHostBrowserMenuItem: React.FC<{ host: Host; onOpenBrowser?: (ho
   return <ContextMenuItem onClick={() => onOpenBrowser(host)}><Globe2 className="mr-2 h-4 w-4" /> {t('terminal.browser.open')}</ContextMenuItem>;
 };
 
+export const WakeOnLanMenuItems: React.FC<{
+  host: Host;
+  onConnect?: (host: Host) => void;
+}> = ({ host, onConnect }) => {
+  const { t } = useI18n();
+  if (!hasWolConfig(host)) return null;
+  return (
+    <>
+      <ContextMenuItem onClick={() => void wakeHost(host, t)}>
+        <Power className="mr-2 h-4 w-4 text-emerald-500" /> {t('vault.hosts.wake')}
+      </ContextMenuItem>
+      {onConnect && (
+        <ContextMenuItem onClick={() => void wakeAndConnectHost(host, onConnect, t)}>
+          <Zap className="mr-2 h-4 w-4 text-amber-500" /> {t('vault.hosts.wakeAndConnect')}
+        </ContextMenuItem>
+      )}
+    </>
+  );
+};
+
 export const HostTreeHostContextMenuContent: React.FC<
   HostTreeHostContextMenuHandlers & { host: Host; enterConnects?: boolean }
 > = ({
@@ -157,6 +179,7 @@ export const HostTreeHostContextMenuContent: React.FC<
       <ContextMenuItem shortcut={enterConnects ? 'Enter' : undefined} onClick={() => onConnect(safeHost)}>
         <Monitor className="mr-2 h-4 w-4" /> {t('vault.hosts.connect')}
       </ContextMenuItem>
+      <WakeOnLanMenuItems host={safeHost} onConnect={onConnect} />
       <OpenDualPaneSftpMenuItem host={safeHost} />
       <CompanionRemoteDesktopMenuItems
         host={safeHost}

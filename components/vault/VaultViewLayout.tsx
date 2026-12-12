@@ -1658,6 +1658,7 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
                   knownHosts={knownHosts}
                   onAddKnownHost={onAddKnownHost}
                   terminalSettings={terminalSettings}
+                  onConnect={handleHostConnect}
                   onSave={(host) => {
                     const latestHost = hosts.find(
                       (entry: { id: string }) => entry.id === host.id,

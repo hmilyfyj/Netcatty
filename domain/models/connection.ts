@@ -230,6 +230,20 @@ export interface HostTotpConfig {
   promptPattern?: string;
 }
 
+/** Non-sensitive Wake-on-LAN configuration for waking a sleeping or powered-off host. */
+export interface HostWolConfig {
+  /** Normalized uppercase MAC address (`AA:BB:CC:DD:EE:FF`). */
+  mac: string;
+  /** Target UDP broadcast address (default: `255.255.255.255`). */
+  broadcastAddress?: string;
+  /** Target UDP port (default: `9`, valid `1..65535`). */
+  port?: number;
+  /** Whether "Wake & Connect" waits for the host TCP port before connecting (default: `true`). */
+  waitForPort?: boolean;
+  /** Maximum seconds to wait for the port to become reachable (default: `60`, clamped `5..300`). */
+  waitTimeoutSeconds?: number;
+}
+
 export type HostOperatingSystem = 'linux' | 'windows' | 'macos' | 'freebsd' | 'unknown';
 export type HostOsSelection = 'auto' | HostOperatingSystem;
 export type HostConnectProtocolBehavior = 'default' | 'ask';
@@ -347,6 +361,8 @@ export interface Host {
   // Remote desktop configuration (standalone or companion on SSH hosts; never holds passwords)
   rdpConfig?: RdpConfig;
   vncConfig?: VncConfig;
+  // Optional Wake-on-LAN configuration (non-secret LAN metadata)
+  wol?: HostWolConfig;
   // SFTP specific configuration
   sftpSudo?: boolean; // Use sudo for SFTP operations (requires password)
   // Remote file browser protocol: Auto tries SFTP then falls back to SCP-mode

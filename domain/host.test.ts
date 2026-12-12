@@ -805,3 +805,30 @@ test("SSH input compatibility migrates legacy hosts once and preserves later cho
   }
   assert.equal(sanitizeHost({ ...legacy, protocol: "telnet" }).sshInputCompatibility, undefined);
 });
+
+test("sanitizeHost preserves and normalizes valid wol config and drops invalid wol", () => {
+  const withValidWol = sanitizeHost(
+    makeHost({
+      wol: {
+        mac: "aa-bb-cc-dd-ee-ff",
+        broadcastAddress: " 192.168.1.255 ",
+        port: 7,
+        waitForPort: false,
+        waitTimeoutSeconds: 45,
+      },
+    }),
+  );
+  assert.deepEqual(withValidWol.wol, {
+    mac: "AA:BB:CC:DD:EE:FF",
+    broadcastAddress: "192.168.1.255",
+    port: 7,
+    waitForPort: false,
+    waitTimeoutSeconds: 45,
+  });
+
+  const withInvalidWol = sanitizeHost(makeHost({ wol: { mac: "invalid" } }));
+  assert.equal("wol" in withInvalidWol, false);
+
+  const withoutWol = sanitizeHost(makeHost());
+  assert.equal("wol" in withoutWol, false);
+});

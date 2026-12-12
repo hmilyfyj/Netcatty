@@ -50,7 +50,11 @@ import { cn } from '../../lib/utils';
 import { matchesHostSearchQuery, matchesSearchQuery } from '../../domain/searchMatcher';
 import { usePinyinMatcherVersion } from '../../application/state/usePinyinMatcherVersion';
 import type { GroupConfig, GroupNode, Host, TerminalTheme } from '../../types';
-import { HostTreeGroupContextMenuContent, HostTreeHostContextMenuContent } from '../host/HostTreeContextMenus';
+import {
+  HostTreeGroupContextMenuContent,
+  HostTreeHostContextMenuContent,
+  WakeOnLanMenuItems,
+} from '../host/HostTreeContextMenus';
 import { HostTreeGroupInlineRenameInput } from '../host/HostTreeGroupInlineRenameInput';
 import { LazyMessageResponse } from '../ai-elements/LazyMessageResponse';
 import { DistroAvatar } from '../DistroAvatar';
@@ -597,6 +601,7 @@ const HostTreeFlatRowItem = memo<HostTreeFlatRowProps>(({
               <ContextMenuItem shortcut={isInlineEditing ? undefined : 'Enter'} onClick={() => onConnect(row.host)}>
                 <Server className="mr-2 h-4 w-4" /> {t('vault.hosts.connect')}
               </ContextMenuItem>
+              <WakeOnLanMenuItems host={row.host} onConnect={onConnect} />
               <ContextMenuItem onClick={() => onEditHost?.(row.host)}>
                 <Settings2 className="mr-2 h-4 w-4" /> {t('terminal.layer.hostTree.editHost')}
               </ContextMenuItem>
