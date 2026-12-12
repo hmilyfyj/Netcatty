@@ -285,6 +285,7 @@ function createBridgeRegistrar(context) {
     getHttpNetworkProxyBridge,
     getWindowManager,
     getVaultBackupBridge,
+    getSocketDebuggerBridge,
     getAppLockController,
     isPathInside,
   } = context;
@@ -315,6 +316,7 @@ function createBridgeRegistrar(context) {
     const aiBridge = getAiBridge();
     const httpNetworkProxyBridge = getHttpNetworkProxyBridge();
     const vaultBackupBridge = getVaultBackupBridge();
+    const socketDebuggerBridge = getSocketDebuggerBridge?.();
     const appLockController = getAppLockController?.();
     const {
       createTrustedPluginBridgeSender,
@@ -816,6 +818,7 @@ function createBridgeRegistrar(context) {
     aiSessionsBackupBridge.registerHandlers(ipcMain);
     require('../bridges/chatTextFileBridge.cjs').registerChatTextFileHandlers(ipcMain, electronModule);
     vaultBackupBridge.registerHandlers(ipcMain, electronModule);
+    socketDebuggerBridge?.registerHandlers?.(ipcMain);
     appLockController?.registerHandlers?.(ipcMain);
   
     // ZMODEM cancel handler

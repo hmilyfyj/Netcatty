@@ -398,3 +398,6 @@ export const STORAGE_KEY_REMOTE_DESKTOP_SHARED_FOLDERS = 'netcatty_remote_deskto
 
 // External Editor remote SSH integration settings (device-local: executable paths & host trust)
 export const STORAGE_KEY_EXTERNAL_EDITOR = 'netcatty_external_editor_v1';
+
+// Lightweight Socket Debugger saved presets (device-local)
+export const STORAGE_KEY_SOCKET_DEBUGGER_PRESETS = 'netcatty_socket_debugger_presets_v1';

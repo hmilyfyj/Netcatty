@@ -401,6 +401,7 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
     protocolSelectHost,
     proxyProfiles,
     ProxyProfilesManager,
+    Radio,
     quickConnectTarget,
     quickConnectWarnings,
     QuickConnectWizard,
@@ -465,6 +466,7 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
     snippetPackages,
     snippets,
     SnippetsManager,
+    SocketDebuggerView,
     SortDropdown,
     sortMode,
     splitViewGridStyle,
@@ -629,6 +631,15 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
         },
       ],
       [
+        "socket-debugger",
+        {
+          id: "socket-debugger",
+          label: t("vault.nav.socketDebugger"),
+          icon: <Radio size={16} className="flex-shrink-0" />,
+          locked: isLockedVaultNavId("socket-debugger"),
+        },
+      ],
+      [
         "snippets",
         {
           id: "snippets",
@@ -696,6 +707,7 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
     LayoutGrid,
     NotebookText,
     Plug,
+    Radio,
     pluginVault?.pages,
     pluginViewBadges,
     t,
@@ -735,6 +747,12 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
   );
   if (currentSection === "knownhosts" && !hasMountedKnownHosts) {
     setHasMountedKnownHosts(true);
+  }
+  const [hasMountedSocketDebugger, setHasMountedSocketDebugger] = React.useState(
+    currentSection === "socket-debugger",
+  );
+  if (currentSection === "socket-debugger" && !hasMountedSocketDebugger) {
+    setHasMountedSocketDebugger(true);
   }
   const keyListRef = React.useRef(keys);
   keyListRef.current = keys;
@@ -1571,6 +1589,25 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
                 </Suspense>
               </LazyLoadBoundary>
             )}
+            {/* Mount SocketDebuggerView lazily on first visit, then keep alive while switching Vault sections */}
+            {hasMountedSocketDebugger ? (
+              <div
+                className={cn(
+                  "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden",
+                  currentSection !== "socket-debugger" && "hidden",
+                )}
+                data-section="vault-socket-debugger-retained"
+              >
+                <LazyLoadBoundary
+                  name="Socket debugger"
+                  resetKey="socket-debugger"
+                >
+                  <Suspense fallback={<VaultSectionLoading />}>
+                    <SocketDebuggerView />
+                  </Suspense>
+                </LazyLoadBoundary>
+              </div>
+            ) : null}
             {/* Mount KnownHostsManager lazily on first visit, then keep hidden with CSS */}
             {hasMountedKnownHosts ? (
               <div style={{ display: currentSection === "knownhosts" ? "contents" : "none" }}>

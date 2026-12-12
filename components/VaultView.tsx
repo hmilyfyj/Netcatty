@@ -21,6 +21,7 @@ import {
   Pin,
   Plug,
   Plus,
+  Radio,
   ScreenShare,
   Search,
   Settings,
@@ -180,6 +181,7 @@ const KeychainManager = lazy(() => import("./KeychainManager"));
 const PortForwarding = lazy(() => import("./PortForwardingNew"));
 const ProxyProfilesManager = lazy(() => import("./ProxyProfilesManager"));
 const SnippetsManager = lazy(() => import("./SnippetsManager"));
+const SocketDebuggerView = lazy(() => import("./SocketDebuggerView"));
 
 export type VaultSection =
   | "hosts"
@@ -188,6 +190,7 @@ export type VaultSection =
   | "snippets"
   | "notes"
   | "port"
+  | "socket-debugger"
   | "knownhosts"
   | "logs"
   | `plugin-vault:${string}`;
@@ -1780,6 +1783,7 @@ const VaultViewInner: React.FC<VaultViewProps> = ({
           protocolSelectHost,
           proxyProfiles,
           ProxyProfilesManager,
+          Radio,
           quickConnectTarget,
           quickConnectWarnings,
           QuickConnectWizard,
@@ -1849,6 +1853,7 @@ const VaultViewInner: React.FC<VaultViewProps> = ({
           snippetPackages,
           snippets,
           SnippetsManager,
+          SocketDebuggerView,
           SortDropdown,
           sortMode,
           splitViewGridStyle,
