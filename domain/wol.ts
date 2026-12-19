@@ -1,4 +1,6 @@
 import type { Host, HostWolConfig } from './models/connection';
+import { isPluginHostProtocol } from './pluginConnection';
+import { sortByVaultOrder } from './vaultOrder';
 
 export const DEFAULT_WOL_BROADCAST_ADDRESS = '255.255.255.255';
 export const DEFAULT_WOL_PORT = 9;
@@ -152,4 +154,61 @@ export function resolveHostWakeTargetPort(
     return validOr(host.etPort ?? host.port, 22);
   }
   return validOr(host.port, 22);
+}
+
+export function canHostUseWol(
+  host?: Pick<Host, 'protocol'> | null,
+): boolean {
+  if (!host) return false;
+  if (host.protocol === 'local' || host.protocol === 'serial') return false;
+  if (
+    isPluginHostProtocol(host.protocol) ||
+    (typeof host.protocol === 'string' && host.protocol.startsWith('plugin:'))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function formatWolTargetSummary(
+  wol: Pick<HostWolConfig, 'broadcastAddress' | 'port'> | null | undefined,
+): string {
+  const broadcast =
+    typeof wol?.broadcastAddress === 'string' && wol.broadcastAddress.trim()
+      ? wol.broadcastAddress.trim()
+      : DEFAULT_WOL_BROADCAST_ADDRESS;
+  const port = isValidWolPort(wol?.port) ? wol.port : DEFAULT_WOL_PORT;
+  return `${broadcast}:${port}`;
+}
+
+export function filterWolHosts(hosts: readonly Host[], query: string): Host[] {
+  const q = query.trim().toLowerCase();
+  const normalizedHexQuery = q.replace(/[^0-9a-f]/g, '');
+  const candidates = hosts.filter((host) => hasWolConfig(host));
+  const filtered = !q
+    ? candidates
+    : candidates.filter((host) => {
+        const wol = normalizeWolConfig(host.wol);
+        const macLower = wol?.mac.toLowerCase() ?? '';
+        const macHex = macLower.replaceAll(':', '');
+        const broadcast = (wol?.broadcastAddress ?? DEFAULT_WOL_BROADCAST_ADDRESS).toLowerCase();
+        const port = String(wol?.port ?? DEFAULT_WOL_PORT);
+        return (
+          (host.label || '').toLowerCase().includes(q) ||
+          (host.hostname || '').toLowerCase().includes(q) ||
+          (host.group || '').toLowerCase().includes(q) ||
+          (host.tags || []).some((tag) => tag.toLowerCase().includes(q)) ||
+          macLower.includes(q) ||
+          (normalizedHexQuery.length >= 2 && macHex.includes(normalizedHexQuery)) ||
+          broadcast.includes(q) ||
+          port.includes(q)
+        );
+      });
+
+  const sorted = sortByVaultOrder(filtered);
+  return [...sorted].sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
+}
+
+export function getHostsWithoutWol(hosts: readonly Host[]): Host[] {
+  return sortByVaultOrder(hosts.filter((host) => canHostUseWol(host) && !hasWolConfig(host)));
 }

@@ -21,6 +21,7 @@ import {
   Pin,
   Plug,
   Plus,
+  Power,
   Radio,
   ScreenShare,
   Search,
@@ -182,9 +183,13 @@ const PortForwarding = lazy(() => import("./PortForwardingNew"));
 const ProxyProfilesManager = lazy(() => import("./ProxyProfilesManager"));
 const SnippetsManager = lazy(() => import("./SnippetsManager"));
 const SocketDebuggerView = lazy(() => import("./SocketDebuggerView"));
+const VncView = lazy(() => import("./VncView"));
+const WolView = lazy(() => import("./WolView"));
 
 export type VaultSection =
   | "hosts"
+  | "vnc"
+  | "wol"
   | "keys"
   | "proxies"
   | "snippets"
@@ -419,16 +424,6 @@ const VaultViewInner: React.FC<VaultViewProps> = ({
     }
   }, [currentSection, vaultNavConfig.hiddenSet, vaultNavConfig.visibleIds]);
 
-  const handleSelectVaultNavItem = useCallback(
-    (id: VaultNavItemId) => {
-      setCurrentSection(id);
-      if (id === "hosts") {
-        setSelectedGroupPath(null);
-      }
-    },
-    [],
-  );
-
   const handleHideVaultNavItem = useCallback(
     (id: VaultNavItemId) => {
       const next = vaultNavConfig.setVisible(id, false);
@@ -621,6 +616,25 @@ const VaultViewInner: React.FC<VaultViewProps> = ({
   // Group panel state
   const [isGroupPanelOpen, setIsGroupPanelOpen] = useState(false);
   const [editingGroupPath, setEditingGroupPath] = useState<string | null>(null);
+
+  const handleSelectVaultNavItem = useCallback(
+    (id: VaultNavItemId) => {
+      if (id !== currentSection) {
+        setIsHostPanelOpen(false);
+        setEditingHost(null);
+        setNewHostGroupPath(null);
+        setIsGroupPanelOpen(false);
+        setEditingGroupPath(null);
+        setIsLocalShellHostPanelOpen(false);
+        setEditingLocalShellHost(null);
+      }
+      setCurrentSection(id);
+      if (id === "hosts") {
+        setSelectedGroupPath(null);
+      }
+    },
+    [currentSection],
+  );
 
   // Compute inherited group defaults for the host being edited
   const editingHostGroupDefaults = useMemo(() => {
@@ -870,7 +884,9 @@ const VaultViewInner: React.FC<VaultViewProps> = ({
 
   const handleDuplicateHost = useCallback(
     (host: Host) => {
-      setCurrentSection("hosts");
+      if (currentSection !== "hosts" && currentSection !== "vnc") {
+        setCurrentSection("hosts");
+      }
       setIsGroupPanelOpen(false);
       setEditingGroupPath(null);
       // Create a copy of the host with a new ID and modified label
@@ -895,7 +911,7 @@ const VaultViewInner: React.FC<VaultViewProps> = ({
       setEditingHost(duplicatedHost);
       setIsHostPanelOpen(true);
     },
-    [t],
+    [currentSection, t],
   );
 
   // Export hosts to CSV
@@ -1780,6 +1796,7 @@ const VaultViewInner: React.FC<VaultViewProps> = ({
           Plug,
           Plus,
           PortForwarding,
+          Power,
           protocolSelectHost,
           proxyProfiles,
           ProxyProfilesManager,
@@ -1888,6 +1905,8 @@ const VaultViewInner: React.FC<VaultViewProps> = ({
           Usb,
           viewMode,
           visibleDisplayedHosts,
+          VncView,
+          WolView,
           X,
           Zap,
         }}

@@ -1176,6 +1176,8 @@ Resalta el panel dividido enfocado:
 
   // Vault navigation
   'vault.nav.hosts': 'Hosts',
+  'vault.nav.vnc': 'VNC',
+  'vault.nav.wol': 'WOL',
   'vault.nav.keychain': 'Llavero',
   'vault.nav.proxies': 'Proxies',
   'vault.nav.portForwarding': 'Reenvío de puertos',

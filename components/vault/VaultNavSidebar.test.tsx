@@ -100,6 +100,8 @@ test('VaultNavSidebar supports drag-and-drop reorder (expanded + collapsed), sho
 
   const LABEL_BY_ID: Record<string, string> = {
     hosts: 'Hosts',
+    vnc: 'VNC',
+    wol: 'WOL',
     keys: 'Keychain',
     proxies: 'Proxies',
     port: 'Port Forwarding',
@@ -215,6 +217,8 @@ test('VaultNavSidebar supports drag-and-drop reorder (expanded + collapsed), sho
     // 1. Initial order includes built-ins (without retired built-in monitor) + plugin pages.
     assert.deepEqual(getVisibleOrder(), [
       'hosts',
+      'vnc',
+      'wol',
       'keys',
       'proxies',
       'port',
@@ -228,7 +232,7 @@ test('VaultNavSidebar supports drag-and-drop reorder (expanded + collapsed), sho
     ]);
     assert.ok(document.querySelector('[data-plugin-vault-fallback]'), 'Hosts retains plugin fallback focus marker');
 
-    // 2. Drag Monitor plugin item before Keychain (index 1 -> top 40, midpoint 60; drop at y=45 => 'before').
+    // 2. Drag Monitor plugin item before VNC (index 1 -> top 40, midpoint 60; drop at y=45 => 'before').
     const dataStore = new Map<string, string>();
     const dt = {
       types: [] as string[],
@@ -238,19 +242,19 @@ test('VaultNavSidebar supports drag-and-drop reorder (expanded + collapsed), sho
       getData(k: string) { return dataStore.get(k) ?? ''; },
     };
     const monitorItem = document.querySelector<HTMLElement>(`[data-vault-nav-item="${MONITOR_PLUGIN}"]`)!;
-    const keysItem = document.querySelector<HTMLElement>('[data-vault-nav-item="keys"]')!;
+    const vncItem = document.querySelector<HTMLElement>('[data-vault-nav-item="vnc"]')!;
 
     await act(async () => {
       monitorItem.dispatchEvent(createDragEvent(dom.window, 'dragstart', { dataTransfer: dt }));
-      keysItem.dispatchEvent(createDragEvent(dom.window, 'dragover', { clientY: 45, dataTransfer: dt }));
+      vncItem.dispatchEvent(createDragEvent(dom.window, 'dragover', { clientY: 45, dataTransfer: dt }));
     });
     assert.equal(
-      keysItem.querySelector('[data-vault-nav-drop-indicator]')?.getAttribute('data-vault-nav-drop-indicator'),
+      vncItem.querySelector('[data-vault-nav-drop-indicator]')?.getAttribute('data-vault-nav-drop-indicator'),
       'before',
       'drop indicator renders cleanly before target',
     );
     await act(async () => {
-      keysItem.dispatchEvent(createDragEvent(dom.window, 'drop', { clientY: 45, dataTransfer: dt }));
+      vncItem.dispatchEvent(createDragEvent(dom.window, 'drop', { clientY: 45, dataTransfer: dt }));
       monitorItem.dispatchEvent(createDragEvent(dom.window, 'dragend', { dataTransfer: dt }));
     });
     assert.equal(getVisibleOrder()[1], MONITOR_PLUGIN, 'Monitor plugin moved right after Hosts');
@@ -335,6 +339,8 @@ test('VaultNavSidebar supports drag-and-drop reorder (expanded + collapsed), sho
     });
     assert.deepEqual(getVisibleOrder(), [
       'hosts',
+      'vnc',
+      'wol',
       'keys',
       'proxies',
       'port',
@@ -396,6 +402,8 @@ test('all five locales define translated Vault navigation customization keys', a
         assert.notEqual(messages[key], en[key], `${locale} left ${key} untranslated`);
       }
     }
+    assert.equal(messages['vault.nav.vnc'], 'VNC', `${locale} missing vault.nav.vnc`);
+    assert.equal(messages['vault.nav.wol'], 'WOL', `${locale} missing vault.nav.wol`);
   }
 });
 

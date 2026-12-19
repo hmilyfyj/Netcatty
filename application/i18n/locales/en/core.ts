@@ -1176,6 +1176,8 @@ Highlight the focused split pane:
 
   // Vault navigation
   'vault.nav.hosts': 'Hosts',
+  'vault.nav.vnc': 'VNC',
+  'vault.nav.wol': 'WOL',
   'vault.nav.keychain': 'Keychain',
   'vault.nav.proxies': 'Proxies',
   'vault.nav.portForwarding': 'Port Forwarding',

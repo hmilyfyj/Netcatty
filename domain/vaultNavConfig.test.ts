@@ -53,6 +53,8 @@ test('normalizeVaultNavConfig handles null, corrupted, duplicate, legacy monitor
     'hosts',
     DB_PLUGIN,
     'keys',
+    'vnc',
+    'wol',
     'proxies',
     'port',
     'socket-debugger',
@@ -91,7 +93,7 @@ test('cold start keeps saved plugin preferences while loading, and prunes uninst
 test('newly installed plugin appears automatically even when a custom order is saved', () => {
   const saved = normalizeVaultNavConfig(
     {
-      order: ['hosts', 'notes', 'keys', 'proxies', 'port', 'socket-debugger', 'snippets', 'knownhosts', 'logs'],
+      order: ['hosts', 'vnc', 'wol', 'notes', 'keys', 'proxies', 'port', 'socket-debugger', 'snippets', 'knownhosts', 'logs'],
       hidden: ['logs'],
     },
     [],
@@ -100,6 +102,8 @@ test('newly installed plugin appears automatically even when a custom order is s
   const reconciled = reconcileVaultNavConfig(saved, [MONITOR_PLUGIN]);
   assert.deepEqual(reconciled.order, [
     'hosts',
+    'vnc',
+    'wol',
     'notes',
     'keys',
     'proxies',
@@ -123,8 +127,7 @@ test('reorderVaultNavItems moves built-in and plugin items before or after targe
   );
 
   const movedMonitorUp = reorderVaultNavItems(base, MONITOR_PLUGIN, 'keys', 'before');
-  assert.equal(movedMonitorUp.order.indexOf(MONITOR_PLUGIN), 1);
-  assert.equal(movedMonitorUp.order.indexOf('keys'), 2);
+  assert.equal(movedMonitorUp.order.indexOf(MONITOR_PLUGIN), movedMonitorUp.order.indexOf('keys') - 1);
   assert.deepEqual(movedMonitorUp.hidden, ['knownhosts']);
 
   const movedHostsAfter = reorderVaultNavItems(movedMonitorUp, 'hosts', 'proxies', 'after');
@@ -140,17 +143,17 @@ test('reorderVaultNavItems moves built-in and plugin items before or after targe
 
 test('moveVaultNavItem swaps across active scope neighbors and ignores boundary moves', () => {
   const base = createDefaultVaultNavConfig([DB_PLUGIN]);
-  const hiddenKeys = setVaultNavItemVisibility(base, 'keys', false, [DB_PLUGIN]);
-  const visibleScope = getVisibleVaultNavIds(hiddenKeys, [DB_PLUGIN]);
+  const hiddenVnc = setVaultNavItemVisibility(base, 'vnc', false, [DB_PLUGIN]);
+  const visibleScope = getVisibleVaultNavIds(hiddenVnc, [DB_PLUGIN]);
 
-  // Moving 'proxies' up within visible scope should jump over hidden 'keys' and swap with 'hosts'.
-  const movedUp = moveVaultNavItem(hiddenKeys, 'proxies', 'up', visibleScope);
-  assert.equal(movedUp.order[0], 'proxies');
-  assert.equal(movedUp.order[1], 'keys');
+  // Moving 'wol' up within visible scope should jump over hidden 'vnc' and swap with 'hosts'.
+  const movedUp = moveVaultNavItem(hiddenVnc, 'wol', 'up', visibleScope);
+  assert.equal(movedUp.order[0], 'wol');
+  assert.equal(movedUp.order[1], 'vnc');
   assert.equal(movedUp.order[2], 'hosts');
 
   // Boundary no-ops
-  assert.equal(moveVaultNavItem(movedUp, 'proxies', 'up', getVisibleVaultNavIds(movedUp, [DB_PLUGIN])), movedUp);
+  assert.equal(moveVaultNavItem(movedUp, 'wol', 'up', getVisibleVaultNavIds(movedUp, [DB_PLUGIN])), movedUp);
   assert.equal(moveVaultNavItem(movedUp, DB_PLUGIN, 'down', getVisibleVaultNavIds(movedUp, [DB_PLUGIN])), movedUp);
 });
 
@@ -249,14 +252,21 @@ test('reconcileVaultNavConfig retains saved plugin slot while plugin remains ins
   assert.deepEqual(afterUninstall.hidden, ['logs']);
 });
 
-test('legacy saved VaultNavConfig without socket-debugger appends it visibly without altering existing preferences', () => {
+test('legacy saved VaultNavConfig without socket-debugger, vnc, or wol appends them visibly without altering existing preferences', () => {
   const legacySaved = {
     order: ['hosts', 'keys', 'proxies', 'port', 'snippets', 'notes', 'knownhosts', 'logs'],
     hidden: ['knownhosts'],
   };
   const normalized = normalizeVaultNavConfig(legacySaved);
+  assert.equal(normalized.order.includes('vnc'), true);
+  assert.equal(normalized.order.includes('wol'), true);
   assert.equal(normalized.order.includes('socket-debugger'), true);
+  assert.equal(normalized.hidden.includes('vnc'), false);
+  assert.equal(normalized.hidden.includes('wol'), false);
   assert.equal(normalized.hidden.includes('socket-debugger'), false);
   assert.deepEqual(normalized.hidden, ['knownhosts']);
-  assert.equal(getVisibleVaultNavIds(normalized).includes('socket-debugger'), true);
+  const visible = getVisibleVaultNavIds(normalized);
+  assert.equal(visible.includes('vnc'), true);
+  assert.equal(visible.includes('wol'), true);
+  assert.equal(visible.includes('socket-debugger'), true);
 });
