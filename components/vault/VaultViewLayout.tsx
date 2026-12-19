@@ -398,6 +398,7 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
     Plug,
     Plus,
     PortForwarding,
+    Power,
     protocolSelectHost,
     proxyProfiles,
     ProxyProfilesManager,
@@ -501,6 +502,8 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
     Usb,
     viewMode,
     visibleDisplayedHosts,
+    VncView,
+    WolView,
     X,
     Zap,
   } = ctx;
@@ -601,6 +604,24 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
           icon: <LayoutGrid size={16} className="flex-shrink-0" />,
           locked: isLockedVaultNavId("hosts"),
           isPluginFallback: true,
+        },
+      ],
+      [
+        "vnc",
+        {
+          id: "vnc",
+          label: t("vault.nav.vnc"),
+          icon: <VncProtocolIcon size={16} className="flex-shrink-0" />,
+          locked: isLockedVaultNavId("vnc"),
+        },
+      ],
+      [
+        "wol",
+        {
+          id: "wol",
+          label: t("vault.nav.wol"),
+          icon: <Power size={16} className="flex-shrink-0" />,
+          locked: isLockedVaultNavId("wol"),
         },
       ],
       [
@@ -707,6 +728,7 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
     LayoutGrid,
     NotebookText,
     Plug,
+    Power,
     Radio,
     pluginVault?.pages,
     pluginViewBadges,
@@ -1435,6 +1457,39 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
               }}
             />
 
+            {currentSection === "vnc" && (
+              <LazyLoadBoundary name="VNC" resetKey="vnc">
+                <Suspense fallback={<VaultSectionLoading />}>
+                  <VncView
+                    hosts={hosts}
+                    hostClickBehavior={hostClickBehavior}
+                    onConnect={handleHostConnect}
+                    onConnectRemoteDesktop={onConnectRemoteDesktop}
+                    onOpenSystemRemoteDesktop={onOpenSystemRemoteDesktop}
+                    onNewVncHost={handleNewVncHost}
+                    onEditHost={handleEditHost}
+                    onDuplicateHost={handleDuplicateHost}
+                    onCopyHostname={handleCopyHostname}
+                    onCopyCredentials={handleCopyCredentials}
+                    onDeleteHost={onDeleteHost}
+                  />
+                </Suspense>
+              </LazyLoadBoundary>
+            )}
+
+            {currentSection === "wol" && (
+              <LazyLoadBoundary name="Wake-on-LAN" resetKey="wol">
+                <Suspense fallback={<VaultSectionLoading />}>
+                  <WolView
+                    hosts={hosts}
+                    onConnect={handleHostConnect}
+                    onEditHost={handleEditHost}
+                    onUpdateHosts={onUpdateHosts}
+                  />
+                </Suspense>
+              </LazyLoadBoundary>
+            )}
+
             {currentSection === "snippets" && (
               <LazyLoadBoundary name="Snippets" resetKey="snippets">
                 <Suspense fallback={<VaultSectionLoading />}>
@@ -1663,7 +1718,7 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
             )}
 
           {/* Host Details Panel */}
-          {currentSection === "hosts" &&
+          {(currentSection === "hosts" || currentSection === "vnc" || currentSection === "wol") &&
             isHostPanelOpen &&
             editingHost?.protocol !== "serial" && (
               <Suspense fallback={null}>

@@ -3,11 +3,15 @@ import test from 'node:test';
 
 import {
   buildMagicPacket,
+  canHostUseWol,
   clampWolWaitTimeoutSeconds,
   DEFAULT_WOL_BROADCAST_ADDRESS,
   DEFAULT_WOL_PORT,
   DEFAULT_WOL_WAIT_FOR_PORT,
   DEFAULT_WOL_WAIT_TIMEOUT_SECONDS,
+  filterWolHosts,
+  formatWolTargetSummary,
+  getHostsWithoutWol,
   hasWolConfig,
   isValidMacAddress,
   MAX_WOL_WAIT_TIMEOUT_SECONDS,
@@ -17,6 +21,7 @@ import {
   resolveHostWakeTargetPort,
   WOL_MAGIC_PACKET_LENGTH,
 } from './wol.ts';
+import type { Host } from './models/connection';
 
 test('normalizeMacAddress accepts colon, hyphen, dot, and bare hex formats', () => {
   assert.equal(normalizeMacAddress('aa:bb:cc:dd:ee:ff'), 'AA:BB:CC:DD:EE:FF');
@@ -131,4 +136,77 @@ test('resolveHostWakeTargetPort picks the protocol-appropriate TCP port', () => 
   assert.equal(resolveHostWakeTargetPort({ protocol: 'telnet', telnetPort: 2323 }), 2323);
   assert.equal(resolveHostWakeTargetPort({ protocol: 'telnet' }), 23);
   assert.equal(resolveHostWakeTargetPort({ protocol: 'ssh', etEnabled: true, etPort: 2022 }), 2022);
+});
+
+const makeHost = (overrides: Partial<Host>): Host => ({
+  id: 'h1',
+  label: 'NAS',
+  hostname: '192.168.2.208',
+  port: 22,
+  username: 'root',
+  tags: [],
+  os: 'linux',
+  ...overrides,
+});
+
+test('canHostUseWol, formatWolTargetSummary, filterWolHosts, and getHostsWithoutWol work accurately', () => {
+  assert.equal(canHostUseWol({ protocol: 'ssh' }), true);
+  assert.equal(canHostUseWol({ protocol: 'vnc' }), true);
+  assert.equal(canHostUseWol({ protocol: 'local' }), false);
+  assert.equal(canHostUseWol({ protocol: 'serial' }), false);
+  assert.equal(canHostUseWol({ protocol: 'plugin:com.acme.db' }), false);
+
+  assert.equal(formatWolTargetSummary(undefined), '255.255.255.255:9');
+  assert.equal(formatWolTargetSummary({ broadcastAddress: '192.168.2.255', port: 7 }), '192.168.2.255:7');
+
+  const hosts: Host[] = [
+    makeHost({
+      id: 'nas',
+      label: 'NAS',
+      hostname: '192.168.2.208',
+      group: 'Home',
+      order: 1,
+      wol: { mac: '24:5E:BE:58:ED:8C', broadcastAddress: '192.168.2.255', port: 9 },
+    }),
+    makeHost({
+      id: 'pc',
+      label: 'Gaming PC',
+      hostname: '192.168.2.50',
+      pinned: true,
+      order: 2,
+      wol: { mac: 'AA:BB:CC:DD:EE:FF' },
+    }),
+    makeHost({
+      id: 'no-wol',
+      label: 'Router',
+      hostname: '192.168.2.1',
+      protocol: 'ssh',
+      order: 3,
+    }),
+    makeHost({
+      id: 'local',
+      label: 'Local',
+      hostname: '',
+      protocol: 'local',
+      order: 4,
+    }),
+  ];
+
+  assert.deepEqual(
+    filterWolHosts(hosts, '').map((h) => h.id),
+    ['pc', 'nas'],
+  );
+  // Matches bare hex MAC without colons
+  assert.deepEqual(
+    filterWolHosts(hosts, '245ebe58').map((h) => h.id),
+    ['nas'],
+  );
+  assert.deepEqual(
+    filterWolHosts(hosts, '192.168.2.50').map((h) => h.id),
+    ['pc'],
+  );
+  assert.deepEqual(
+    getHostsWithoutWol(hosts).map((h) => h.id),
+    ['no-wol'],
+  );
 });

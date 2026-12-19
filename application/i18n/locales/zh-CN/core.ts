@@ -729,6 +729,8 @@ Vaults 标签保持扁平，不使用这块背景。
 
   // Vault navigation
   'vault.nav.hosts': '主机',
+  'vault.nav.vnc': 'VNC',
+  'vault.nav.wol': 'WOL',
   'vault.nav.keychain': '钥匙串',
   'vault.nav.proxies': '代理',
   'vault.nav.portForwarding': '端口转发',

@@ -729,6 +729,8 @@ Vaults 分頁維持扁平，不使用這塊背景。
 
   // Vault navigation
   'vault.nav.hosts': '主機',
+  'vault.nav.vnc': 'VNC',
+  'vault.nav.wol': 'WOL',
   'vault.nav.keychain': '鑰匙串',
   'vault.nav.proxies': '代理',
   'vault.nav.portForwarding': '埠轉發',

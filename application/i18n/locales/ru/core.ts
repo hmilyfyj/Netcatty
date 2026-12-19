@@ -1160,6 +1160,8 @@ export const ruCoreMessages: Messages = {
 
   // Vault navigation
   'vault.nav.hosts': 'Хосты',
+  'vault.nav.vnc': 'VNC',
+  'vault.nav.wol': 'WOL',
   'vault.nav.keychain': 'Связка ключей',
   'vault.nav.proxies': 'Прокси',
   'vault.nav.portForwarding': 'Проброс портов',
