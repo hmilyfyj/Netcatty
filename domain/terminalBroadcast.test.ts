@@ -12,8 +12,8 @@ import type { TerminalSession } from './models.ts';
 
 const session = (
   id: string,
-  overrides: Pick<TerminalSession, 'workspaceId' | 'hiddenFromTabs'> = {},
-): Pick<TerminalSession, 'id' | 'workspaceId' | 'hiddenFromTabs'> => ({
+  overrides: Pick<TerminalSession, 'workspaceId' | 'hiddenFromTabs' | 'externalMcpOwned'> = {},
+): Pick<TerminalSession, 'id' | 'workspaceId' | 'hiddenFromTabs' | 'externalMcpOwned'> => ({
   id,
   ...overrides,
 });
@@ -100,6 +100,32 @@ test('group console switching immediately changes global broadcast participants'
   assert.deepEqual(resolveGlobalBroadcastSessionIds(sessions, [{ id: 'other', activeSessionId: 'a' }]), ['local']);
 });
 
+test('广播不跨越用户与外部 MCP 会话', () => {
+  const user = session('user');
+  const ai = session('ai', { externalMcpOwned: true });
+  const groupConsole = { id: 'group-console', groupId: 'g1' };
+  const input = { sessions: [user, ai], globalBroadcastEnabled: true };
+  assert.deepEqual(resolveTerminalBroadcastTargetIds({ ...input, sourceSessionId: user.id }), []);
+  assert.deepEqual(resolveTerminalBroadcastTargetIds({ ...input, sourceSessionId: ai.id }), []);
+  assert.deepEqual(resolveTerminalBroadcastTargetIds({ ...input, sourceSessionId: user.id, directTargetSessionIds: [ai.id] }), []);
+  assert.deepEqual(resolveTerminalBroadcastTargetIds({
+    ...input,
+    sessions: [user, ai].map((entry) => ({ ...entry, workspaceId: 'shared' })),
+    sourceSessionId: user.id,
+  }), []);
+  assert.deepEqual(resolveTerminalBroadcastTargetIds({
+    sessions: [groupConsole, ai],
+    groups: [{ id: 'g1', activeSessionId: groupConsole.id }],
+    sourceSessionId: groupConsole.id,
+    globalBroadcastEnabled: true,
+  }), []);
+  assert.deepEqual(resolveTerminalBroadcastTargetIds({
+    sessions: [groupConsole, ai],
+    groups: [{ id: 'g1', activeSessionId: groupConsole.id }],
+    sourceSessionId: ai.id,
+    globalBroadcastEnabled: true,
+  }), []);
+});
 test('direct target IDs bypass workspace and global mode selection', () => {
   assert.deepEqual(
     resolveTerminalBroadcastTargetIds({
