@@ -88,6 +88,7 @@ test('VncView lists standalone and companion VNC hosts, connects via VNC, and tr
       hostname: '192.168.2.88',
       vncConfig: { enabled: true, port: 5901, tunnelViaHostSsh: true },
     }),
+    makeHost({ id: 'vnc-3', label: '   ', protocol: 'vnc', hostname: '192.168.2.99', port: 5902 }),
   ];
 
   const connected: Array<{ id: string; protocol: string }> = [];
@@ -122,7 +123,37 @@ test('VncView lists standalone and companion VNC hosts, connects via VNC, and tr
     const renderedIds = Array.from(document.querySelectorAll<HTMLElement>('[data-vnc-host-id]')).map(
       (el) => el.getAttribute('data-vnc-host-id'),
     );
-    assert.deepEqual(renderedIds, ['vnc-1', 'vnc-2']);
+    assert.deepEqual(renderedIds, ['vnc-1', 'vnc-2', 'vnc-3']);
+
+    // Custom host labels are rendered in dedicated header rows (separate from footer badges/actions in grid view)
+    const vnc1Label = document.querySelector<HTMLElement>('[data-vnc-host-label="vnc-1"]');
+    const vnc2Label = document.querySelector<HTMLElement>('[data-vnc-host-label="vnc-2"]');
+    const vnc3Label = document.querySelector<HTMLElement>('[data-vnc-host-label="vnc-3"]');
+    const vnc2Footer = document.querySelector<HTMLElement>('[data-vnc-card-footer="vnc-2"]');
+    assert.equal(vnc1Label?.textContent, 'Mac Studio');
+    assert.equal(vnc1Label?.getAttribute('title'), 'Mac Studio');
+    assert.equal(vnc2Label?.textContent, 'Ubuntu Box');
+    assert.equal(vnc2Label?.getAttribute('title'), 'Ubuntu Box');
+    assert.equal(vnc3Label?.textContent, '192.168.2.99');
+    assert.ok(vnc2Footer, 'grid card should render badges and actions in a separate footer row');
+    assert.equal(vnc2Footer.contains(vnc2Label), false);
+    assert.ok(vnc2Footer.querySelector('[data-vnc-connect="vnc-2"]'));
+
+    // Switching to list view still displays custom host labels cleanly
+    const listViewButton = document.querySelector<HTMLButtonElement>('button[aria-label="List"]');
+    assert.ok(listViewButton);
+    await act(async () => {
+      listViewButton.click();
+      await settle();
+    });
+    assert.equal(
+      document.querySelector<HTMLElement>('[data-vnc-host-id="vnc-2"]')?.getAttribute('data-vnc-view-mode'),
+      'list',
+    );
+    assert.equal(
+      document.querySelector<HTMLElement>('[data-vnc-host-label="vnc-2"]')?.textContent,
+      'Ubuntu Box',
+    );
 
     await act(async () => {
       document.querySelector<HTMLButtonElement>('[data-vnc-connect="vnc-2"]')!.click();
