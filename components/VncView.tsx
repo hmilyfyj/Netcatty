@@ -241,6 +241,116 @@ const VncView: React.FC<VncViewProps> = ({
               const isViewOnly = host.vncConfig?.viewOnly === true;
               const isSelected = selectedHostId === host.id;
               const displayLabel = host.label?.trim() || host.hostname?.trim() || "VNC";
+              const badges = (
+                <>
+                  <Badge
+                    variant="secondary"
+                    className="shrink-0 bg-teal-500/12 text-teal-600 dark:text-teal-400 border-teal-500/20 px-1.5 py-0 text-[10px]"
+                  >
+                    {mode === "standalone"
+                      ? t("vault.vnc.mode.standalone")
+                      : t("vault.vnc.mode.companion")}
+                  </Badge>
+                  {isTunneled && (
+                    <Badge
+                      variant="outline"
+                      className="shrink-0 gap-1 px-1.5 py-0 text-[10px] text-muted-foreground"
+                    >
+                      <SshTunnelIcon size={10} />
+                      <span>{t("vault.vnc.badge.tunnel")}</span>
+                    </Badge>
+                  )}
+                  {isViewOnly && (
+                    <Badge
+                      variant="outline"
+                      className="shrink-0 gap-1 px-1.5 py-0 text-[10px] text-muted-foreground"
+                    >
+                      <Eye size={10} />
+                      <span>{t("vault.vnc.badge.viewOnly")}</span>
+                    </Badge>
+                  )}
+                </>
+              );
+              const metadataLine = (
+                <div
+                  className={cn(
+                    "flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground",
+                    effectiveViewMode === "grid" ? "mt-1" : "mt-0.5",
+                  )}
+                >
+                  <span className="max-w-full truncate font-mono" title={endpoint}>
+                    {endpoint}
+                  </span>
+                  {displayNumber !== null && (
+                    <span className="shrink-0 text-[11px] opacity-80">
+                      {t("vault.vnc.display", { display: displayNumber })}
+                    </span>
+                  )}
+                  {host.group && (
+                    <span
+                      className="max-w-full truncate text-[11px] opacity-75"
+                      title={host.group}
+                    >
+                      · {host.group}
+                    </span>
+                  )}
+                </div>
+              );
+              const actionButtons = (
+                <div
+                  className="flex shrink-0 items-center gap-1"
+                  onClick={(e) => e.stopPropagation()}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    className="h-8 gap-1.5 px-2.5 text-xs bg-teal-500/12 text-teal-600 hover:bg-teal-500/20 dark:text-teal-400"
+                    onClick={() => handleConnectVnc(host)}
+                    data-vnc-connect={host.id}
+                  >
+                    <VncProtocolIcon size={14} />
+                    <span>{t("vault.hosts.connect")}</span>
+                  </Button>
+
+                  {onOpenSystemRemoteDesktop && (
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8 text-muted-foreground hover:text-foreground"
+                          onClick={() => onOpenSystemRemoteDesktop(sanitizeHost(host), "vnc")}
+                          aria-label={t("vault.hosts.openInSystemVnc")}
+                        >
+                          <SystemVncClientIcon size={14} />
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent side="top">
+                        {t("vault.hosts.openInSystemVnc")}
+                      </TooltipContent>
+                    </Tooltip>
+                  )}
+
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="h-8 w-8 text-muted-foreground hover:text-foreground"
+                        onClick={() => onEditHost(host)}
+                        aria-label={t("action.edit")}
+                      >
+                        <Pencil size={14} />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent side="top">{t("action.edit")}</TooltipContent>
+                  </Tooltip>
+                </div>
+              );
 
               return (
                 <ContextMenu key={host.id}>
@@ -249,6 +359,7 @@ const VncView: React.FC<VncViewProps> = ({
                       role="button"
                       tabIndex={0}
                       data-vnc-host-id={host.id}
+                      data-vnc-view-mode={effectiveViewMode}
                       onClick={() => handleCardClick(host)}
                       onDoubleClick={() => handleCardDoubleClick(host)}
                       onKeyDown={(e) => {
@@ -258,120 +369,69 @@ const VncView: React.FC<VncViewProps> = ({
                         }
                       }}
                       className={cn(
-                        "group relative flex items-center gap-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer",
+                        "group relative flex text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer",
                         effectiveViewMode === "grid"
-                          ? "soft-card elevate rounded-xl px-3.5 py-3"
-                          : "rounded-lg border border-transparent px-3 py-2.5 hover:bg-secondary/60 hover:border-border/50",
+                          ? "soft-card elevate flex-col justify-between gap-3 rounded-xl px-3.5 py-3"
+                          : "items-center gap-3 rounded-lg border border-transparent px-3 py-2.5 hover:bg-secondary/60 hover:border-border/50",
                         isSelected && "ring-2 ring-primary/60",
                       )}
                     >
-                      <DistroAvatar
-                        host={host}
-                        fallback={displayLabel}
-                        size={effectiveViewMode === "grid" ? "lg" : "md"}
-                      />
+                      {effectiveViewMode === "grid" ? (
+                        <>
+                          <div className="flex min-w-0 items-start gap-3">
+                            <DistroAvatar
+                              host={host}
+                              fallback={displayLabel}
+                              size="lg"
+                            />
 
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="truncate text-sm font-semibold text-foreground">
-                            {displayLabel}
-                          </span>
-                          <Badge
-                            variant="secondary"
-                            className="shrink-0 bg-teal-500/12 text-teal-600 dark:text-teal-400 border-teal-500/20 px-1.5 py-0 text-[10px]"
-                          >
-                            {mode === "standalone"
-                              ? t("vault.vnc.mode.standalone")
-                              : t("vault.vnc.mode.companion")}
-                          </Badge>
-                          {isTunneled && (
-                            <Badge
-                              variant="outline"
-                              className="shrink-0 gap-1 px-1.5 py-0 text-[10px] text-muted-foreground"
-                            >
-                              <SshTunnelIcon size={10} />
-                              <span>{t("vault.vnc.badge.tunnel")}</span>
-                            </Badge>
-                          )}
-                          {isViewOnly && (
-                            <Badge
-                              variant="outline"
-                              className="shrink-0 gap-1 px-1.5 py-0 text-[10px] text-muted-foreground"
-                            >
-                              <Eye size={10} />
-                              <span>{t("vault.vnc.badge.viewOnly")}</span>
-                            </Badge>
-                          )}
-                        </div>
-
-                        <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
-                          <span className="truncate font-mono">{endpoint}</span>
-                          {displayNumber !== null && (
-                            <span className="shrink-0 text-[11px] opacity-80">
-                              {t("vault.vnc.display", { display: displayNumber })}
-                            </span>
-                          )}
-                          {host.group && (
-                            <span className="truncate text-[11px] opacity-75">
-                              · {host.group}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-
-                      <div
-                        className="flex shrink-0 items-center gap-1"
-                        onClick={(e) => e.stopPropagation()}
-                        onDoubleClick={(e) => e.stopPropagation()}
-                      >
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="sm"
-                          className="h-8 gap-1.5 px-2.5 text-xs bg-teal-500/12 text-teal-600 hover:bg-teal-500/20 dark:text-teal-400"
-                          onClick={() => handleConnectVnc(host)}
-                          data-vnc-connect={host.id}
-                        >
-                          <VncProtocolIcon size={14} />
-                          <span>{t("vault.hosts.connect")}</span>
-                        </Button>
-
-                        {onOpenSystemRemoteDesktop && (
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="icon"
-                                className="h-8 w-8 text-muted-foreground hover:text-foreground"
-                                onClick={() => onOpenSystemRemoteDesktop(sanitizeHost(host), "vnc")}
-                                aria-label={t("vault.hosts.openInSystemVnc")}
+                            <div className="min-w-0 flex-1">
+                              <div
+                                className="truncate text-sm font-semibold leading-5 text-foreground"
+                                title={displayLabel}
+                                data-vnc-host-label={host.id}
                               >
-                                <SystemVncClientIcon size={14} />
-                              </Button>
-                            </TooltipTrigger>
-                            <TooltipContent side="top">
-                              {t("vault.hosts.openInSystemVnc")}
-                            </TooltipContent>
-                          </Tooltip>
-                        )}
+                                {displayLabel}
+                              </div>
+                              {metadataLine}
+                            </div>
+                          </div>
 
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="icon"
-                              className="h-8 w-8 text-muted-foreground hover:text-foreground"
-                              onClick={() => onEditHost(host)}
-                              aria-label={t("action.edit")}
-                            >
-                              <Pencil size={14} />
-                            </Button>
-                          </TooltipTrigger>
-                          <TooltipContent side="top">{t("action.edit")}</TooltipContent>
-                        </Tooltip>
-                      </div>
+                          <div
+                            className="flex items-center justify-between gap-2 border-t border-border/40 pt-2.5"
+                            data-vnc-card-footer={host.id}
+                          >
+                            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                              {badges}
+                            </div>
+                            {actionButtons}
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <DistroAvatar
+                            host={host}
+                            fallback={displayLabel}
+                            size="md"
+                          />
+
+                          <div className="min-w-0 flex-1">
+                            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                              <span
+                                className="max-w-full truncate text-sm font-semibold text-foreground"
+                                title={displayLabel}
+                                data-vnc-host-label={host.id}
+                              >
+                                {displayLabel}
+                              </span>
+                              {badges}
+                            </div>
+                            {metadataLine}
+                          </div>
+
+                          {actionButtons}
+                        </>
+                      )}
                     </div>
                   </ContextMenuTrigger>
 
