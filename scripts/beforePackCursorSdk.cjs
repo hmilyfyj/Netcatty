@@ -12,6 +12,11 @@ const CURSOR_PLATFORM_PACKAGES = {
   win32: ["@cursor/sdk-win32-x64"],
 };
 
+const REQUIRED_PREBUILD_ARTIFACTS = [
+  "electron/preload.bundle.cjs",
+  "dist/monaco/vs/loader.js",
+];
+
 function readJson(filePath) {
   return JSON.parse(fs.readFileSync(filePath, "utf8"));
 }
@@ -68,8 +73,32 @@ function ensureCursorSdkPlatformPackages({
   return missingPackages;
 }
 
+function assertPrebuildArtifacts({ projectDir }) {
+  const missing = [];
+  for (const relPath of REQUIRED_PREBUILD_ARTIFACTS) {
+    const fullPath = path.join(projectDir, ...relPath.split("/"));
+    let stat = null;
+    try {
+      stat = fs.statSync(fullPath);
+    } catch {
+      stat = null;
+    }
+    if (!stat || !stat.isFile() || stat.size === 0) {
+      missing.push(relPath);
+    }
+  }
+  if (missing.length > 0) {
+    throw new Error(
+      `[beforePack] Missing required prebuild artifact(s): ${missing.join(", ")}. ` +
+      `If npm ignore-scripts=true is configured, run "npm run prebuild" before packaging.`,
+    );
+  }
+}
+
 function beforePackCursorSdk(context = {}) {
   const projectDir = context.appDir || process.cwd();
+  const verifyPrebuild = context.assertPrebuildArtifacts || assertPrebuildArtifacts;
+  verifyPrebuild({ projectDir });
   const platform = context.electronPlatformName || process.platform;
   const hostPlatform = context.hostPlatform || process.platform;
   const arch = normalizeWindowsHelperArch(context.arch || process.env.npm_config_arch || process.arch);
@@ -91,5 +120,7 @@ function beforePackCursorSdk(context = {}) {
 module.exports = beforePackCursorSdk;
 module.exports.default = beforePackCursorSdk;
 module.exports.beforePackCursorSdk = beforePackCursorSdk;
+module.exports.assertPrebuildArtifacts = assertPrebuildArtifacts;
 module.exports.ensureCursorSdkPlatformPackages = ensureCursorSdkPlatformPackages;
 module.exports.CURSOR_PLATFORM_PACKAGES = CURSOR_PLATFORM_PACKAGES;
+module.exports.REQUIRED_PREBUILD_ARTIFACTS = REQUIRED_PREBUILD_ARTIFACTS;
