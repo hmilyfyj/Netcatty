@@ -871,6 +871,9 @@ export const ruCoreMessages: Messages = {
   'settings.terminal.sidePanel.autoOpen.desc': 'Автоматически открывать боковую панель после подключения терминала.',
   'settings.terminal.sidePanel.autoOpenPane': 'Боковая панель по умолчанию',
   'settings.terminal.sidePanel.autoOpenPane.desc': 'Выберите, какую панель открывать в первую очередь.',
+  'settings.terminal.sidePanel.defaultLayout': 'Сохранённое расположение по умолчанию',
+  'settings.terminal.sidePanel.defaultLayout.desc': 'Сохранено пользовательское расположение боковой панели по умолчанию для автоматического открытия.',
+  'settings.terminal.sidePanel.clearDefaultLayout': 'Сбросить расположение по умолчанию',
   'settings.terminal.sidePanel.pane.sftp': 'SFTP',
   'settings.terminal.sidePanel.pane.scripts': 'Скрипты',
   'settings.terminal.sidePanel.pane.history': 'История',
@@ -1160,6 +1163,8 @@ export const ruCoreMessages: Messages = {
 
   // Vault navigation
   'vault.nav.hosts': 'Хосты',
+  'vault.nav.vnc': 'VNC',
+  'vault.nav.wol': 'WOL',
   'vault.nav.keychain': 'Связка ключей',
   'vault.nav.proxies': 'Прокси',
   'vault.nav.portForwarding': 'Проброс портов',

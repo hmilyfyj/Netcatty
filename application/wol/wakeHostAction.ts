@@ -3,6 +3,8 @@ import {
   DEFAULT_WOL_BROADCAST_ADDRESS,
   DEFAULT_WOL_PORT,
   DEFAULT_WOL_WAIT_TIMEOUT_SECONDS,
+  isValidWolPort,
+  normalizeMacAddress,
   normalizeWolConfig,
   resolveHostWakeTargetPort,
 } from '../../domain/wol';
@@ -15,6 +17,51 @@ const activeWaitRequestByHostId = new Map<string, string>();
 
 const resolveHostDisplayName = (host: Pick<Host, 'label' | 'hostname'>): string =>
   host.label?.trim() || host.hostname?.trim() || 'Host';
+
+/**
+ * Send an ad-hoc Wake-on-LAN Magic Packet directly to a MAC address (without a saved Host).
+ */
+export async function sendQuickWakePacket(
+  options: {
+    mac: string;
+    broadcastAddress?: string;
+    port?: number;
+  },
+  t: TranslateFn,
+): Promise<{ ok: boolean; error?: string }> {
+  const normalizedMac = normalizeMacAddress(options.mac);
+  if (!normalizedMac) {
+    return { ok: false, error: t('hostDetails.wol.mac.invalid') };
+  }
+
+  const port = options.port ?? DEFAULT_WOL_PORT;
+  if (!isValidWolPort(port)) {
+    return { ok: false, error: t('vault.wol.panel.errorPortInvalid') };
+  }
+
+  const broadcastAddress =
+    options.broadcastAddress?.trim() || DEFAULT_WOL_BROADCAST_ADDRESS;
+
+  const result = await wolService.send({
+    mac: normalizedMac,
+    broadcastAddress,
+    port,
+  });
+
+  if (!result.ok) {
+    const errorMsg = result.error || t('common.error');
+    notify.error(t('vault.wol.quickFailed', { error: errorMsg }));
+    return { ok: false, error: errorMsg };
+  }
+
+  notify.success(
+    t('vault.wol.quickSent', {
+      mac: normalizedMac,
+      target: `${broadcastAddress}:${port}`,
+    }),
+  );
+  return { ok: true };
+}
 
 /**
  * Send a Wake-on-LAN Magic Packet to the host and report the outcome via toast.

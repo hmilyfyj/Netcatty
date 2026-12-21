@@ -21,6 +21,7 @@ import {
   Pin,
   Plug,
   Plus,
+  Power,
   Radio,
   ScreenShare,
   Search,
@@ -182,9 +183,13 @@ const PortForwarding = lazy(() => import("./PortForwardingNew"));
 const ProxyProfilesManager = lazy(() => import("./ProxyProfilesManager"));
 const SnippetsManager = lazy(() => import("./SnippetsManager"));
 const SocketDebuggerView = lazy(() => import("./SocketDebuggerView"));
+const VncView = lazy(() => import("./VncView"));
+const WolView = lazy(() => import("./WolView"));
 
 export type VaultSection =
   | "hosts"
+  | "vnc"
+  | "wol"
   | "keys"
   | "proxies"
   | "snippets"
@@ -326,6 +331,18 @@ interface VaultViewProps {
   };
 }
 
+function downloadHostExport(content: string, type: string, filename: string) {
+  const blob = new Blob([content], { type });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
 const VaultViewInner: React.FC<VaultViewProps> = ({
   hosts,
   keys,
@@ -418,16 +435,6 @@ const VaultViewInner: React.FC<VaultViewProps> = ({
       );
     }
   }, [currentSection, vaultNavConfig.hiddenSet, vaultNavConfig.visibleIds]);
-
-  const handleSelectVaultNavItem = useCallback(
-    (id: VaultNavItemId) => {
-      setCurrentSection(id);
-      if (id === "hosts") {
-        setSelectedGroupPath(null);
-      }
-    },
-    [],
-  );
 
   const handleHideVaultNavItem = useCallback(
     (id: VaultNavItemId) => {
@@ -621,6 +628,25 @@ const VaultViewInner: React.FC<VaultViewProps> = ({
   // Group panel state
   const [isGroupPanelOpen, setIsGroupPanelOpen] = useState(false);
   const [editingGroupPath, setEditingGroupPath] = useState<string | null>(null);
+
+  const handleSelectVaultNavItem = useCallback(
+    (id: VaultNavItemId) => {
+      if (id !== currentSection) {
+        setIsHostPanelOpen(false);
+        setEditingHost(null);
+        setNewHostGroupPath(null);
+        setIsGroupPanelOpen(false);
+        setEditingGroupPath(null);
+        setIsLocalShellHostPanelOpen(false);
+        setEditingLocalShellHost(null);
+      }
+      setCurrentSection(id);
+      if (id === "hosts") {
+        setSelectedGroupPath(null);
+      }
+    },
+    [currentSection],
+  );
 
   // Compute inherited group defaults for the host being edited
   const editingHostGroupDefaults = useMemo(() => {
@@ -870,7 +896,9 @@ const VaultViewInner: React.FC<VaultViewProps> = ({
 
   const handleDuplicateHost = useCallback(
     (host: Host) => {
-      setCurrentSection("hosts");
+      if (currentSection !== "hosts" && currentSection !== "vnc") {
+        setCurrentSection("hosts");
+      }
       setIsGroupPanelOpen(false);
       setEditingGroupPath(null);
       // Create a copy of the host with a new ID and modified label
@@ -895,7 +923,7 @@ const VaultViewInner: React.FC<VaultViewProps> = ({
       setEditingHost(duplicatedHost);
       setIsHostPanelOpen(true);
     },
-    [t],
+    [currentSection, t],
   );
 
   // Export hosts to CSV
@@ -932,15 +960,7 @@ const VaultViewInner: React.FC<VaultViewProps> = ({
       return;
     }
 
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `hosts_export_${new Date().toISOString().slice(0, 10)}.csv`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    downloadHostExport(csv, "text/csv;charset=utf-8;", `hosts_export_${new Date().toISOString().slice(0, 10)}.csv`);
 
     if (unreadablePassphraseCount > 0) {
       toast.warning(
@@ -969,6 +989,21 @@ const VaultViewInner: React.FC<VaultViewProps> = ({
       );
     }
   }, [hosts, keys, proxyProfiles, identities, groupConfigs, t]);
+
+  const handleExportSshConfig = useCallback(async () => {
+    try {
+      const { exportVaultSshConfig } = await import("../domain/vaultSshConfigExport");
+      const { text, skippedCount } = exportVaultSshConfig(hosts, groupConfigs, identities, keys, proxyProfileIdSet);
+      if (!text) {
+        toast.warning(t("vault.hosts.export.sshEmpty"));
+        return;
+      }
+      downloadHostExport(text, "text/plain;charset=utf-8", "netcatty-ssh.conf");
+      if (skippedCount) toast.warning(t("vault.hosts.export.sshSkipped", { count: skippedCount }));
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error), t("vault.hosts.export.sshFailed"));
+    }
+  }, [hosts, groupConfigs, identities, keys, proxyProfileIdSet, t]);
 
   // Copy hostname/IP for cross-host paste without opening the editor
   const handleCopyHostname = useCallback(
@@ -1689,6 +1724,7 @@ const VaultViewInner: React.FC<VaultViewProps> = ({
           handleEditHost,
           handleEditTag,
           handleExportHosts,
+          handleExportSshConfig,
           handleHostConnect,
           handleImportFileSelected,
           handleNewHost,
@@ -1780,6 +1816,7 @@ const VaultViewInner: React.FC<VaultViewProps> = ({
           Plug,
           Plus,
           PortForwarding,
+          Power,
           protocolSelectHost,
           proxyProfiles,
           ProxyProfilesManager,
@@ -1888,6 +1925,8 @@ const VaultViewInner: React.FC<VaultViewProps> = ({
           Usb,
           viewMode,
           visibleDisplayedHosts,
+          VncView,
+          WolView,
           X,
           Zap,
         }}
