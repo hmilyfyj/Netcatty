@@ -994,4 +994,6 @@ export const arTerminalMessages: Messages = {
   "terminal.externalEditor.prompt.allowOnce": "السماح مرة واحدة",
   "terminal.externalEditor.prompt.alwaysTrust": "الوثوق بالمضيف دائمًا",
   "terminal.externalEditor.autoSetupConfigured": "تم تكوين أوامر المحرر البعيد ({editor})",
+  "tabs.newConsole": "وحدة تحكم جديدة",
+  "tabs.consoleIndex": "وحدة التحكم {index}",
 };
