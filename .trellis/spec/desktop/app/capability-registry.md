@@ -24,3 +24,5 @@
 | Plugin host | `electron/plugins/` | `NETCATTY_PLUGIN_DEV=1` 预览 |
 | Plugin contract | `packages/plugin-contract` | 公共 schema 与线协议 |
 | Temp files | `tempDirBridge.getTempFilePath` | 唯一临时目录入口 |
+| VNC 视图聚合 | `domain/vncHosts.ts`、`components/VncView.tsx` | 汇总独立 VNC 与伴生 VNC 主机（复用 Vault 数据源） |
+| WOL 唤醒能力 | `domain/wol.ts`、`application/wol/wakeHostAction.ts`、`components/WolView.tsx` | 魔法包配置、唤醒/唤醒并连接与侧栏绑定 |

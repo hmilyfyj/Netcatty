@@ -6,6 +6,7 @@ const path = require("node:path");
 
 const {
   CURSOR_PLATFORM_PACKAGES,
+  assertPrebuildArtifacts,
   beforePackCursorSdk,
   ensureCursorSdkPlatformPackages,
 } = require("./beforePackCursorSdk.cjs");
@@ -74,6 +75,7 @@ test("beforePackCursorSdk builds Windows Hello helper only for Windows packages"
     electronPlatformName: "win32",
     hostPlatform: "win32",
     arch: 3,
+    assertPrebuildArtifacts: () => {},
     ensureCursorSdkPlatformPackages: () => [],
     buildWindowsHelloHelper: (projectDir) => calls.push(projectDir),
   });
@@ -84,6 +86,7 @@ test("beforePackCursorSdk builds Windows Hello helper only for Windows packages"
     appDir: process.cwd(),
     electronPlatformName: "darwin",
     hostPlatform: "win32",
+    assertPrebuildArtifacts: () => {},
     ensureCursorSdkPlatformPackages: () => [],
     buildWindowsHelloHelper: (projectDir) => calls.push(projectDir),
   });
@@ -100,6 +103,7 @@ test("beforePackCursorSdk falls back to npm_config_arch for Windows Hello helper
       appDir: process.cwd(),
       electronPlatformName: "win32",
       hostPlatform: "win32",
+      assertPrebuildArtifacts: () => {},
       ensureCursorSdkPlatformPackages: () => [],
       buildWindowsHelloHelper: (projectDir) => calls.push(projectDir),
     });
@@ -120,6 +124,7 @@ test("beforePackCursorSdk fails Windows packaging when Windows Hello helper buil
       appDir: process.cwd(),
       electronPlatformName: "win32",
       hostPlatform: "win32",
+      assertPrebuildArtifacts: () => {},
       ensureCursorSdkPlatformPackages: () => [],
       buildWindowsHelloHelper: () => ({ skipped: true, reason: "compiler-unavailable" }),
     }),
@@ -133,12 +138,44 @@ test("beforePackCursorSdk automatically skips host-only Windows helpers during c
     appDir: process.cwd(),
     electronPlatformName: "win32",
     hostPlatform: "darwin",
+    assertPrebuildArtifacts: () => {},
     ensureCursorSdkPlatformPackages: () => [],
     buildWindowsHelloHelper: () => {
       built = true;
     },
   });
   assert.equal(built, false);
+});
+
+test("beforePackCursorSdk fails fast when prebuild artifacts are missing or empty", (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "netcatty-prebuild-check-"));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  assert.throws(
+    () => beforePackCursorSdk({
+      appDir: tempDir,
+      electronPlatformName: "darwin",
+      ensureCursorSdkPlatformPackages: () => [],
+    }),
+    /Missing required prebuild artifact\(s\): electron\/preload\.bundle\.cjs, dist\/monaco\/vs\/loader\.js/,
+  );
+
+  fs.mkdirSync(path.join(tempDir, "electron"), { recursive: true });
+  fs.writeFileSync(path.join(tempDir, "electron", "preload.bundle.cjs"), "module.exports = {};\n", "utf8");
+  fs.mkdirSync(path.join(tempDir, "dist", "monaco", "vs"), { recursive: true });
+  fs.writeFileSync(path.join(tempDir, "dist", "monaco", "vs", "loader.js"), "", "utf8");
+
+  assert.throws(
+    () => assertPrebuildArtifacts({ projectDir: tempDir }),
+    /Missing required prebuild artifact\(s\): dist\/monaco\/vs\/loader\.js/,
+  );
+
+  fs.writeFileSync(path.join(tempDir, "dist", "monaco", "vs", "loader.js"), "define({});\n", "utf8");
+  assert.doesNotThrow(() => beforePackCursorSdk({
+    appDir: tempDir,
+    electronPlatformName: "darwin",
+    ensureCursorSdkPlatformPackages: () => [],
+  }));
 });
 
 test("Windows packaging rebuilds patched node-pty from source for the target architecture", () => {

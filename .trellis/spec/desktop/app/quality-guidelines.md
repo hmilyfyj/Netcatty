@@ -21,7 +21,8 @@ npm run build
 - 插件运行时：`npm run test:plugin-runtime`；真实窗口冒烟：`npm run test:plugin-runtime:electron`。
 - 渲染进程保持 ASCII，除非已有文件本身需要非 ASCII。
 - 给上游 GitHub 开 issue 必须带 `[Bug]` / `[Feature]` / `[Other]` 前缀，并填 `.github/ISSUE_TEMPLATE/`。
-- 本机 npm 若设置 `ignore-scripts=true`，依赖虽安装成功但 patch-package、Electron 与 native rebuild 未执行。新 checkout 使用 `npm ci --ignore-scripts=false`，确认 postinstall 日志后再测试/打包；不要修改用户全局 npm 配置。
+- 本机 npm 若设置 `ignore-scripts=true`，不仅 `npm ci` 会跳过 `patch-package`/native rebuild，**`npm run build` 也会静默跳过 `prebuild`**（`copy-monaco.cjs && build:preload`），导致 `app.asar` 缺 `/electron/preload.bundle.cjs` 而启动黑屏（`ISSUE-2051`）。新 checkout 须用 `npm_config_ignore_scripts=false npm ci`，打包前显式执行 `npm run prebuild`（`beforePackCursorSdk.cjs` 已加前置强检）并在打包后跑 `npm run verify:packaged-asar` 校验 `app.asar` 内含 `preload.bundle.cjs` 与 `dist/monaco/`；不要修改用户全局 npm 配置。
+- macOS 本地 ARM64 打包固定带 `CSC_IDENTITY_AUTO_DISCOVERY=false`（`ISSUE-2041`），避免 `electron-builder` 自动误选本机其他开发证书破坏 ad-hoc 签名与独立 `LC_UUID`；替换 `/Applications/Netcatty.app` 前先退出进程并离线备份 `userData`、旧 App 与 plist。
 
 ## SSH 加密补丁
 
